@@ -1,0 +1,16 @@
+name: hermes-cross-review
+version: 1.0.0
+manifest_version: 2
+description: Require independent same-card review for Kanban code workers.
+license: Apache-2.0
+provides_hooks:
+  - pre_tool_call
+config_schema:
+  reviewers:
+    type: dict
+    default: {}
+    description: Builder-to-reviewer overrides and additions to the built-in map.
+  skip_cards:
+    type: list
+    default: []
+    description: Operator-approved non-code exceptions as exact board/task-id strings.

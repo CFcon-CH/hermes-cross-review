@@ -1,3 +1,109 @@
 """Cross-review plugin for Hermes Agent kanban cards."""
 
-__version__ = "0.0.0"
+import json
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+__version__ = "1.0.0"
+
+DEFAULT_REVIEWERS = {
+    "codex-engineering-qa": "claude-engineering",
+    "claude-engineering": "codex-engineering-qa",
+    "basalt-local": "claude-engineering",
+    "omlx-local": "claude-engineering",
+}
+COMPLETE = "kanban_complete"
+REQUEST_REVIEW = "kanban_request_review"
+
+
+def _block(message):
+    return {"action": "block", "message": message}
+
+
+def _review_run(task, profile):
+    # The worker owns a running card in both lanes. Read the exact claim in one
+    # snapshot, rather than inferring its lane from kanban_show's last 50 events.
+    uri = Path(os.environ["HERMES_KANBAN_DB"]).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
+        row = conn.execute("""
+            SELECT event.payload
+            FROM tasks AS task JOIN task_events AS event
+              ON event.task_id = task.id AND event.run_id = task.current_run_id
+            WHERE task.id = ? AND task.assignee = ? AND task.status = 'running'
+              AND task.current_run_id = ? AND task.claim_lock = ? AND event.kind = 'claimed'
+            ORDER BY event.id DESC LIMIT 1
+        """, (task, profile, int(os.environ["HERMES_KANBAN_RUN_ID"]),
+              os.environ["HERMES_KANBAN_CLAIM_LOCK"])).fetchone()
+    if row is None:
+        raise ValueError("Current claim not found")
+    return json.loads(row[0]).get("source_status", "ready") == "review"
+
+
+def _reviewers(ctx):
+    try:
+        return DEFAULT_REVIEWERS | ctx.get_config("reviewers", {}), True
+    except Exception:
+        # Preserve default coverage if the config cannot be read. Do not govern
+        # unrecognized profiles based on a failed config lookup.
+        return DEFAULT_REVIEWERS, False
+
+
+def _audit_skip(ctx, task, board, tool_name):
+    try:
+        response = ctx.dispatch_tool("kanban_comment", {
+            "task_id": task,
+            "board": board,
+            "body": f"Cross-review: operator-configured non-code exception used for {tool_name}.",
+        })
+        return json.loads(response).get("ok") is True
+    except Exception:
+        return False
+
+
+def _builder_decision(ctx, tool_name, args, task, reviewer):
+    board = os.environ["HERMES_KANBAN_BOARD"]
+    if args.get("task_id") not in (None, task) or args.get("board") not in (None, board):
+        return _block("Cross-review can only authorize the current worker card and board.")
+    if tool_name == REQUEST_REVIEW and args.get("reviewer") == reviewer:
+        return None
+    skip_cards = ctx.get_config("skip_cards", [])
+    if not isinstance(skip_cards, list):
+        return _block("Cross-review could not read skip_cards; ask the operator to check plugin settings.")
+    if f"{board}/{task}" in skip_cards:
+        if _audit_skip(ctx, task, board, tool_name):
+            return None
+        return _block("Cross-review could not record the non-code exception via kanban_comment.")
+    handoff = f"kanban_request_review(reviewer={reviewer})"
+    if tool_name == COMPLETE:
+        return _block(f"Code cards end with {handoff}")
+    return _block(f"Request review with {handoff}.")
+
+
+def register(ctx):
+    """Register the Hermes worker policy hook."""
+    def guard(tool_name, args, **_context):
+        if tool_name not in (COMPLETE, REQUEST_REVIEW):
+            return None
+        task = os.environ.get("HERMES_KANBAN_TASK")
+        if not task:
+            return None
+        profile = os.environ.get("HERMES_PROFILE", "")
+        reviewers, valid_settings = _reviewers(ctx)
+        if profile not in reviewers:
+            return None
+        try:
+            if _review_run(task, profile):
+                return None
+        except Exception:
+            return _block("Cross-review could not verify the active Kanban claim; ask the operator to check worker state.")
+        reviewer = reviewers[profile]
+        if not valid_settings or not isinstance(reviewer, str) or not reviewer.strip() or reviewer == profile:
+            return _block("Cross-review could not resolve a peer reviewer; ask the operator to check plugin settings.")
+        try:
+            return _builder_decision(ctx, tool_name, args, task, reviewer)
+        except Exception:
+            return _block("Cross-review could not evaluate the exception or tool arguments; ask the operator to check plugin settings.")
+
+    ctx.register_hook("pre_tool_call", guard)

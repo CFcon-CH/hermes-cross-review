@@ -1,0 +1,164 @@
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import cross_review
+
+BUILDER = "codex-engineering-qa"
+PEER = "claude-engineering"
+TASK = "t_fixture"
+REVIEW = "kanban_request_review"
+COMPLETE = "kanban_complete"
+
+
+class Context:
+    def __init__(self):
+        self.settings = {}
+        self.comments = []
+        self.reply = '{"ok": true}'
+
+    def get_config(self, key, default):
+        return self.settings.get(key, default)
+
+    def register_hook(self, name, callback):
+        assert name == "pre_tool_call"
+        self.callback = callback
+
+    def dispatch_tool(self, name, args):
+        assert name == "kanban_comment"
+        self.comments.append(args)
+        return self.reply
+
+
+class WorkerTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = root / "board #1.sqlite"
+        self.env = self.enterContext(patch.dict(os.environ, {
+            "HERMES_KANBAN_TASK": TASK,
+            "HERMES_KANBAN_BOARD": "work",
+            "HERMES_KANBAN_DB": str(self.db),
+            "HERMES_KANBAN_RUN_ID": "12",
+            "HERMES_KANBAN_CLAIM_LOCK": "fixture:1",
+            "HERMES_PROFILE": BUILDER,
+        }, clear=True))
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executescript("""
+                CREATE TABLE tasks (id, assignee, status, current_run_id, claim_lock);
+                CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id, run_id, kind, payload);
+            """)
+            conn.execute("INSERT INTO tasks VALUES (?, ?, 'running', 12, 'fixture:1')", (TASK, BUILDER))
+            conn.execute("INSERT INTO task_events VALUES (NULL, ?, 12, 'claimed', ?)",
+                         (TASK, '{}'))
+        self.ctx = Context()
+        cross_review.register(self.ctx)
+
+    def call(self, tool, **args):
+        return self.ctx.callback(tool_name=tool, args=args, session_id="test")
+
+    def assertBlocked(self, result, text):
+        self.assertEqual(result['action'], 'block')
+        self.assertIn(text, result['message'])
+
+    def test_builder_must_handoff_instead_of_completing(self):
+        self.assertBlocked(self.call(COMPLETE), f"Code cards end with kanban_request_review(reviewer={PEER})")
+
+    def test_missing_and_wrong_reviewer_are_vetoed_without_rewrite(self):
+        for args in ({}, {'reviewer': BUILDER}):
+            with self.subTest(args=args):
+                original = args.copy()
+                result = self.ctx.callback(tool_name=REVIEW, args=args)
+                self.assertBlocked(result, f"reviewer={PEER}")
+                self.assertEqual(args, original)
+        self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+
+    def test_current_reviewer_is_not_subject_to_builder_guard(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE task_events SET payload = ?", ('{"source_status":"review"}',))
+            # Recent heartbeats obscure the claim in the public history view.
+            conn.executemany("INSERT INTO task_events VALUES (NULL, ?, 12, 'heartbeat', NULL)", [(TASK,)] * 60)
+        self.ctx.settings['reviewers'] = False
+        for tool in (COMPLETE, REVIEW, 'kanban_request_changes'):
+            self.assertIsNone(self.call(tool))
+
+    def test_closed_older_review_is_not_an_approval_for_a_new_build(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO task_events VALUES (NULL, ?, 11, 'claimed', ?)",
+                         (TASK, '{"source_status":"review"}'))
+            conn.execute("INSERT INTO task_events VALUES (NULL, ?, 11, 'completed', NULL)", (TASK,))
+        self.assertBlocked(self.call(COMPLETE), f"reviewer={PEER}")
+
+    def test_wrong_scope_fails_closed(self):
+        for args in ({'task_id': 'other'}, {'board': 'other'}):
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER, **args), 'worker card and board')
+        self.assertIsNone(self.call(REVIEW, reviewer=PEER, task_id=TASK, board='work'))
+
+    def test_unknown_worker_and_non_worker_tools_are_untouched(self):
+        self.env['HERMES_PROFILE'] = 'operations'
+        self.assertIsNone(self.call(COMPLETE))
+        self.env['HERMES_PROFILE'] = BUILDER
+        self.assertIsNone(self.call('kanban_show'))
+        del self.env['HERMES_KANBAN_TASK']
+        self.assertIsNone(self.call(COMPLETE))
+
+    def test_config_can_override_and_add_reviewers(self):
+        self.ctx.settings['reviewers'] = {BUILDER: 'peer-two', 'operations': 'peer-three'}
+        self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'reviewer=peer-two')
+        self.assertIsNone(self.call(REVIEW, reviewer='peer-two'))
+        self.env['HERMES_PROFILE'] = 'operations'
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET assignee = 'operations'")
+        self.assertBlocked(self.call(COMPLETE), 'reviewer=peer-three')
+
+    def test_bad_mapping_fails_closed_for_builders_only(self):
+        for setting in (False, {BUILDER: BUILDER}, {BUILDER: ''}, {BUILDER: 1}):
+            with self.subTest(setting=setting):
+                self.ctx.settings['reviewers'] = setting
+                self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+        self.env['HERMES_PROFILE'] = 'operations'
+        self.ctx.settings['reviewers'] = False
+        self.assertIsNone(self.call(COMPLETE))
+
+    def test_unreadable_or_stale_claim_fails_closed(self):
+        with patch.dict(self.env, {'HERMES_KANBAN_RUN_ID': '11'}):
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'verify the active Kanban claim')
+        with patch.dict(self.env, {'HERMES_KANBAN_DB': str(self.db) + '.missing'}):
+            self.assertBlocked(self.call(COMPLETE), 'verify the active Kanban claim')
+        self.assertFalse(Path(str(self.db) + '.missing').exists())
+
+    def test_only_operator_allowlisted_board_and_card_can_skip(self):
+        self.ctx.settings['skip_cards'] = [f'other/{TASK}']
+        self.assertBlocked(self.call(COMPLETE, metadata={'cross_review': 'skip'}), f'reviewer={PEER}')
+        self.assertEqual(self.ctx.comments, [])
+        self.ctx.settings['skip_cards'] = [f'work/{TASK}']
+        self.assertIsNone(self.call(COMPLETE))
+        event, = self.ctx.comments
+        self.assertEqual((event['board'], event['task_id']), ('work', TASK))
+        self.assertIn('kanban_complete', event['body'])
+        self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+        self.assertEqual(len(self.ctx.comments), 1)
+
+    def test_failed_exception_audit_prevents_completion(self):
+        self.ctx.settings['skip_cards'] = [f'work/{TASK}']
+        self.ctx.reply = '{"ok": false}'
+        self.assertBlocked(self.call(COMPLETE), 'record the non-code exception')
+        self.ctx.reply = 'not JSON'
+        self.assertBlocked(self.call(COMPLETE), 'record the non-code exception')
+
+    def test_malformed_exception_setting_prevents_completion(self):
+        self.ctx.settings['skip_cards'] = f'work/{TASK}'
+        self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+        self.assertEqual(self.ctx.comments, [])
+
+    def test_config_lookup_exception_does_not_allow_completion(self):
+        def read_setting(key, default):
+            if key == 'skip_cards':
+                raise OSError('settings unavailable')
+            return default
+
+        with patch.object(self.ctx, 'get_config', side_effect=read_setting):
+            self.assertBlocked(self.call(COMPLETE), 'could not evaluate the exception')
