@@ -43,11 +43,9 @@ def _review_run(task, profile):
 
 def _reviewers(ctx):
     try:
-        return DEFAULT_REVIEWERS | ctx.get_config("reviewers", {}), True
+        return DEFAULT_REVIEWERS | ctx.get_config("reviewers", {})
     except Exception:
-        # Preserve default coverage if the config cannot be read. Do not govern
-        # unrecognized profiles based on a failed config lookup.
-        return DEFAULT_REVIEWERS, False
+        return {}
 
 
 def _audit_skip(ctx, task, board, tool_name):
@@ -55,7 +53,7 @@ def _audit_skip(ctx, task, board, tool_name):
         response = ctx.dispatch_tool("kanban_comment", {
             "task_id": task,
             "board": board,
-            "body": f"Cross-review: operator-configured non-code exception used for {tool_name}.",
+            "body": f"Cross-review: operator-configured non-code exception authorizes an attempt at {tool_name}.",
         })
         return json.loads(response).get("ok") is True
     except Exception:
@@ -83,6 +81,10 @@ def _builder_decision(ctx, tool_name, args, task, reviewer):
 
 def register(ctx):
     """Register the Hermes worker policy hook."""
+    # Once observed, a profile stays governed until this hook is reloaded.
+    # A failed read must not turn an additional builder into an unmapped one.
+    governed = set(DEFAULT_REVIEWERS) | _reviewers(ctx).keys()
+
     def guard(tool_name, args, **_context):
         if tool_name not in (COMPLETE, REQUEST_REVIEW):
             return None
@@ -90,16 +92,20 @@ def register(ctx):
         if not task:
             return None
         profile = os.environ.get("HERMES_PROFILE", "")
-        reviewers, valid_settings = _reviewers(ctx)
-        if profile not in reviewers:
+        reviewers = _reviewers(ctx)
+        governed.update(reviewers)
+        if profile not in governed:
             return None
         try:
-            if _review_run(task, profile):
-                return None
+            review_run = _review_run(task, profile)
         except Exception:
             return _block("Cross-review could not verify the active Kanban claim; ask the operator to check worker state.")
-        reviewer = reviewers[profile]
-        if not valid_settings or not isinstance(reviewer, str) or not reviewer.strip() or reviewer == profile:
+        if review_run:
+            if tool_name == COMPLETE:
+                return None
+            return _block("Reviewers must use kanban_complete or kanban_request_changes, not kanban_request_review.")
+        reviewer = reviewers.get(profile)
+        if not isinstance(reviewer, str) or not reviewer.strip() or reviewer == profile:
             return _block("Cross-review could not resolve a peer reviewer; ask the operator to check plugin settings.")
         try:
             return _builder_decision(ctx, tool_name, args, task, reviewer)

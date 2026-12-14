@@ -61,6 +61,7 @@ class WorkerTest(unittest.TestCase):
         return self.ctx.callback(tool_name=tool, args=args, session_id="test")
 
     def assertBlocked(self, result, text):
+        self.assertIsNotNone(result, 'expected a veto, but the hook allowed the action')
         self.assertEqual(result['action'], 'block')
         self.assertIn(text, result['message'])
 
@@ -76,14 +77,25 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(args, original)
         self.assertIsNone(self.call(REVIEW, reviewer=PEER))
 
-    def test_current_reviewer_is_not_subject_to_builder_guard(self):
+    def claim_review(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE task_events SET payload = ?", ('{"source_status":"review"}',))
             # Recent heartbeats obscure the claim in the public history view.
             conn.executemany("INSERT INTO task_events VALUES (NULL, ?, 12, 'heartbeat', NULL)", [(TASK,)] * 60)
+
+    def test_current_reviewer_can_issue_native_verdicts(self):
+        self.claim_review()
         self.ctx.settings['reviewers'] = False
-        for tool in (COMPLETE, REVIEW, 'kanban_request_changes'):
+        for tool in (COMPLETE, 'kanban_request_changes'):
             self.assertIsNone(self.call(tool))
+
+    def test_current_reviewer_cannot_request_another_review(self):
+        self.claim_review()
+        self.ctx.settings['skip_cards'] = [f'work/{TASK}']
+        for args in ({}, {'reviewer': PEER}, {'reviewer': 'operations'}):
+            with self.subTest(args=args):
+                self.assertBlocked(self.call(REVIEW, **args), 'kanban_request_changes')
+        self.assertEqual(self.ctx.comments, [])
 
     def test_closed_older_review_is_not_an_approval_for_a_new_build(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
@@ -113,6 +125,23 @@ class WorkerTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE tasks SET assignee = 'operations'")
         self.assertBlocked(self.call(COMPLETE), 'reviewer=peer-three')
+
+    def test_configured_worker_remains_governed_after_settings_failure(self):
+        self.env['HERMES_PROFILE'] = 'operations'
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET assignee = 'operations'")
+        self.ctx.settings['reviewers'] = {'operations': PEER}
+        cross_review.register(self.ctx)
+        with patch.object(self.ctx, 'get_config', side_effect=OSError('settings unavailable')):
+            self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'check plugin settings')
+            self.env['HERMES_PROFILE'] = 'unmapped'
+            self.assertIsNone(self.call(COMPLETE))
+        self.env['HERMES_PROFILE'] = 'operations'
+        self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+        # Hermes can also return the default when settings disappear.
+        self.ctx.settings.clear()
+        self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
 
     def test_bad_mapping_fails_closed_for_builders_only(self):
         for setting in (False, {BUILDER: BUILDER}, {BUILDER: ''}, {BUILDER: 1}):
