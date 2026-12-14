@@ -14,9 +14,24 @@ each governed profile selected. Prefer pinning an approved revision with
 hermes plugins install https://github.com/CFcon-CH/hermes-cross-review --enable
 ```
 
-Use the in-process Python plugin runtime. Restart the profile's worker runtime
-or start a fresh worker attempt to pick up installation or setting changes.
-There are no additional Python runtime dependencies.
+Set `plugins.isolation` to `in_process` in each governed profile:
+
+```sh
+hermes config set plugins.isolation in_process
+```
+
+This is a profile-wide setting, not a per-plugin override. Review its impact
+on other Python plugins before applying it. Restart the profile's worker
+runtime or start a fresh worker attempt to pick up installation or setting
+changes. There are no additional Python runtime dependencies.
+
+Before relying on the policy, use a disposable board to verify each governed
+profile (including additions): its worker must be denied direct completion and
+a wrong or omitted reviewer, and must be able to hand off to the configured
+peer. Verify that the peer can approve or request changes. A governed peer
+must also be denied a second handoff from its review run. Use unused test
+cards with no skip entries. `hermes plugins validate` checks the plugin
+package, but does not prove that a Kanban worker enforces the policy.
 
 ## Review workflow
 
@@ -31,8 +46,10 @@ A builder submits `kanban_request_review` with the mapped `reviewer`, a summary
 and verification evidence. Missing or different reviewers are rejected without
 rewriting the request. In review, the peer looks for defects and opportunities
 to simplify the implementation, then approves with `kanban_complete` or sends
-it back with `kanban_request_changes`. The reviewer is not subject to the
-builder rule. A reopened card needs a new review for the new build.
+it back with `kanban_request_changes`. The builder rule does not apply to those
+native verdicts. A governed reviewer cannot hand off the card for another
+review from that review run. A reopened card needs a new review for the new
+build.
 
 ## Configure
 
@@ -43,6 +60,7 @@ uses a different model. Unmapped profiles are not governed.
 
 ```yaml
 plugins:
+  isolation: in_process
   entries:
     hermes-cross-review:
       settings:
@@ -53,10 +71,11 @@ plugins:
 ```
 
 `skip_cards` defaults to an empty list. An operator may add an exact
-`board/task-id` for a non-code card. If an action uses that exception, the
-plugin records it with `kanban_comment` before allowing the action. An audit
-failure vetoes the action. A worker-supplied metadata field cannot grant an
-exception. Remove temporary entries once they are no longer needed.
+`board/task-id` for a non-code card. Before allowing an attempt under that
+exception, the plugin records the authorization with `kanban_comment`. The
+comment does not imply the transition succeeded. An audit failure vetoes the
+action. A worker-supplied metadata field cannot grant an exception. Remove
+temporary entries once they are no longer needed.
 
 ## Enforcement scope
 
@@ -68,8 +87,17 @@ or dashboard transitions, or protect against removal of the plugin.
 Hermes sets a claimed card to `running` in both lanes. The plugin uses the
 worker's pinned database, task, run and claim identifiers to read the exact
 claim event in read-only mode. This SQLite schema is specific to Hermes
-v1.0.4; re-run the contract checks before upgrading Hermes. An unverifiable
-claim or a policy error yields a veto for a governed worker.
+v1.0.4; re-run the contract checks before upgrading Hermes. Fail-closed behavior
+is limited to policy errors handled by the active hook for governed workers.
+Hermes itself does not veto on an unhandled hook exception or a missing hook.
+
+An additional profile stays governed once the hook has read its mapping. If a
+later read fails or its entry disappears, the builder cannot finish or hand
+off until its mapping is readable again. Start a fresh worker to apply an
+intentional removal. If settings are unreadable before the hook ever sees an
+additional profile's mapping, the hook cannot distinguish it from an unmapped
+profile. Do not dispatch production work for additional profiles until their
+configuration and the disposable-board checks above are verified.
 
 ## Test
 
