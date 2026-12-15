@@ -82,9 +82,19 @@ def _builder_decision(ctx, tool_name, args, task, reviewer):
 
 def register(ctx):
     """Register the Hermes worker policy hook."""
-    # Remember explicit entries, including overrides of built-in profiles.
-    # Losing an observed entry must not enable a fallback or a direct finish.
-    configured = set(_configured_reviewers(ctx) or {})
+    # Keep observed roles when settings disappear mid-worker. Builders must
+    # not fall back to defaults, and reviewer-only peers still cannot re-route.
+    configured_builders = set()
+    review_targets = set(DEFAULT_REVIEWERS.values())
+
+    def read_reviewers():
+        reviewers = _configured_reviewers(ctx)
+        entries = reviewers or {}
+        configured_builders.update(entries)
+        review_targets.update(peer for peer in entries.values() if isinstance(peer, str) and peer)
+        return reviewers
+
+    read_reviewers()
 
     def guard(tool_name, args, **_context):
         if tool_name not in (COMPLETE, REQUEST_REVIEW):
@@ -93,10 +103,9 @@ def register(ctx):
         if not task:
             return None
         profile = os.environ.get("HERMES_PROFILE", "")
-        reviewers = _configured_reviewers(ctx)
-        if reviewers is not None:
-            configured.update(reviewers)
-        if profile not in configured and profile not in DEFAULT_REVIEWERS:
+        reviewers = read_reviewers()
+        builder = profile in configured_builders or profile in DEFAULT_REVIEWERS
+        if not builder and profile not in review_targets:
             return None
         try:
             review_run = _review_run(task, profile)
@@ -106,9 +115,11 @@ def register(ctx):
             if tool_name == COMPLETE:
                 return None
             return _block("Reviewers must use kanban_complete or kanban_request_changes, not kanban_request_review.")
+        if not builder:
+            return None
         reviewer = None
         if reviewers is not None:
-            mapping = reviewers if profile in configured else DEFAULT_REVIEWERS
+            mapping = reviewers if profile in configured_builders else DEFAULT_REVIEWERS
             reviewer = mapping.get(profile)
         # Hermes canonicalizes Kanban assignees. Require the configured spelling
         # to be canonical too, so a case or whitespace variant cannot self-review.
