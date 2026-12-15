@@ -6,6 +6,10 @@ description: Require independent same-card review for Kanban code workers.
 license: Apache-2.0
 provides_hooks:
   - pre_tool_call
+  - kanban_task_blocked
+  - kanban_task_completed
+provides_tools:
+  - cross_review_kanban_unblock
 config_schema:
   reviewers:
     type: dict
@@ -15,3 +19,7 @@ config_schema:
     type: list
     default: []
     description: Operator-approved non-code exceptions as exact board/task-id strings.
+  second_opinion_builders:
+    type: list
+    default: [claude-engineering, codex-engineering-qa, basalt-local, basalt-qwen4, omlx-local]
+    description: Builder profiles eligible for an automatic second opinion on a blocked card; [] disables the wake path.

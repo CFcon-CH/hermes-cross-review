@@ -6,6 +6,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from . import second_opinion
+
 __version__ = "1.0.0"
 
 DEFAULT_REVIEWERS = {
@@ -20,6 +22,12 @@ REQUEST_REVIEW = "kanban_request_review"
 
 def _block(message):
     return {"action": "block", "message": message}
+
+
+def _active_profile():
+    from hermes_cli.profiles import current_profile_name
+
+    return current_profile_name()
 
 
 def _review_run(task, profile):
@@ -107,12 +115,23 @@ def register(ctx):
 
     read_reviewers()
 
+    def outside_worker(args):
+        if args.get("task_id") is None:
+            return None
+        profile = _active_profile()
+        read_reviewers()
+        governed = configured_builders | DEFAULT_REVIEWERS.keys() | review_targets
+        governed |= second_opinion.configured_builders(ctx)
+        if profile in governed:
+            return _block("Cross-review denies explicit lifecycle calls outside a Kanban worker for this profile.")
+        return None
+
     def guard(tool_name, args, **_context):
         if tool_name not in (COMPLETE, REQUEST_REVIEW):
             return None
         task = os.environ.get("HERMES_KANBAN_TASK")
         if not task:
-            return None
+            return outside_worker(args)
         profile = os.environ.get("HERMES_PROFILE", "")
         reviewers = read_reviewers()
         builder = profile in configured_builders or profile in DEFAULT_REVIEWERS
@@ -144,3 +163,4 @@ def register(ctx):
             return _block("Cross-review could not evaluate the exception or tool arguments; ask the operator to check plugin settings.")
 
     ctx.register_hook("pre_tool_call", guard)
+    second_opinion.register(ctx)
