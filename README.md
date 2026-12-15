@@ -54,9 +54,12 @@ build.
 ## Configure
 
 In each governed profile's `config.yaml`, use the standard plugin settings
-namespace. `reviewers` adds or overrides entries in the built-in map. Set the
-same policy across governed profiles and ensure each configured peer actually
-uses a different model. Unmapped profiles are not governed.
+namespace. `reviewers` adds or overrides entries in the built-in map. Use
+lowercase Hermes profile IDs without surrounding whitespace. An invalid casing
+or padding in the reviewer value, or a reviewer equal to the builder, blocks
+builder completion and handoff until corrected. Set the same policy across
+governed profiles and ensure each configured peer actually uses a different
+model. Unmapped profiles are not governed.
 
 ```yaml
 plugins:
