@@ -200,6 +200,29 @@ class WorkerTest(unittest.TestCase):
         self.ctx.settings['reviewers'] = False
         self.assertIsNone(self.call(COMPLETE))
 
+    def test_noncanonical_added_builder_key_still_governs_that_profile(self):
+        self.env['HERMES_PROFILE'] = 'extra-code'
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET assignee = 'extra-code'")
+        self.ctx.settings['reviewers'] = {'Extra-Code': PEER, 42: PEER}
+        self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+        self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'check plugin settings')
+        self.ctx.settings.clear()
+        self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+        self.env['HERMES_PROFILE'] = 'unmapped'
+        self.assertIsNone(self.call(COMPLETE))
+
+    def test_noncanonical_builtin_key_blocks_default_and_colliding_override(self):
+        for canonical_entry in ({}, {BUILDER: PEER}):
+            for alias in (BUILDER.upper(), f' {BUILDER} '):
+                with self.subTest(alias=alias, canonical_entry=canonical_entry):
+                    for mapping in ({**canonical_entry, alias: 'configured-peer'},
+                                    {alias: 'configured-peer', **canonical_entry}):
+                        self.ctx.settings['reviewers'] = mapping
+                        self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'check plugin settings')
+        self.ctx.settings['reviewers'] = {BUILDER: 'configured-peer'}
+        self.assertIsNone(self.call(REVIEW, reviewer='configured-peer'))
+
     def test_case_variant_of_builder_is_not_an_independent_reviewer(self):
         reviewer = BUILDER.upper()
         self.ctx.settings['reviewers'] = {BUILDER: reviewer}
@@ -228,6 +251,14 @@ class WorkerTest(unittest.TestCase):
         self.assertIn('kanban_complete', event['body'])
         self.assertIsNone(self.call(REVIEW, reviewer=PEER))
         self.assertEqual(len(self.ctx.comments), 1)
+
+    def test_allowlisted_card_still_requires_mapped_reviewer_for_handoff(self):
+        self.ctx.settings['skip_cards'] = [f'work/{TASK}']
+        for args in ({}, {'reviewer': 'operations'}):
+            with self.subTest(args=args):
+                self.assertBlocked(self.call(REVIEW, **args), f'reviewer={PEER}')
+        self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+        self.assertEqual(self.ctx.comments, [])
 
     def test_failed_exception_audit_prevents_completion(self):
         self.ctx.settings['skip_cards'] = [f'work/{TASK}']

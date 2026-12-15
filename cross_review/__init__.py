@@ -44,17 +44,30 @@ def _review_run(task, profile):
 def _configured_reviewers(ctx):
     try:
         reviewers = ctx.get_config("reviewers", {})
-        return reviewers if isinstance(reviewers, dict) else None
+        if not isinstance(reviewers, dict):
+            return None
+        entries = {}
+        for key, peer in reviewers.items():
+            if not isinstance(key, str):
+                continue  # Cannot name a Hermes profile.
+            profile = key.strip().lower()
+            # Invalid spelling poisons that profile's override regardless of
+            # order, including if the canonical spelling is also present.
+            if key != profile:
+                entries[profile] = None
+            else:
+                entries.setdefault(profile, peer)
+        return entries
     except Exception:
         return None
 
 
-def _audit_skip(ctx, task, board, tool_name):
+def _audit_skip(ctx, task, board):
     try:
         response = ctx.dispatch_tool("kanban_comment", {
             "task_id": task,
             "board": board,
-            "body": f"Cross-review: operator-configured non-code exception authorizes an attempt at {tool_name}.",
+            "body": "Cross-review: operator-configured non-code exception authorizes an attempt at kanban_complete.",
         })
         return json.loads(response).get("ok") is True
     except Exception:
@@ -65,19 +78,17 @@ def _builder_decision(ctx, tool_name, args, task, reviewer):
     board = os.environ["HERMES_KANBAN_BOARD"]
     if args.get("task_id") not in (None, task) or args.get("board") not in (None, board):
         return _block("Cross-review can only authorize the current worker card and board.")
-    if tool_name == REQUEST_REVIEW and args.get("reviewer") == reviewer:
-        return None
+    handoff = f"kanban_request_review(reviewer={reviewer})"
+    if tool_name == REQUEST_REVIEW:
+        return None if args.get("reviewer") == reviewer else _block(f"Request review with {handoff}.")
     skip_cards = ctx.get_config("skip_cards", [])
     if not isinstance(skip_cards, list):
         return _block("Cross-review could not read skip_cards; ask the operator to check plugin settings.")
     if f"{board}/{task}" in skip_cards:
-        if _audit_skip(ctx, task, board, tool_name):
+        if _audit_skip(ctx, task, board):
             return None
         return _block("Cross-review could not record the non-code exception via kanban_comment.")
-    handoff = f"kanban_request_review(reviewer={reviewer})"
-    if tool_name == COMPLETE:
-        return _block(f"Code cards end with {handoff}")
-    return _block(f"Request review with {handoff}.")
+    return _block(f"Code cards end with {handoff}")
 
 
 def register(ctx):
@@ -124,7 +135,8 @@ def register(ctx):
         # Hermes canonicalizes Kanban assignees. Require the configured spelling
         # to be canonical too, so a case or whitespace variant cannot self-review.
         if not isinstance(reviewer, str) or not reviewer or reviewer != reviewer.strip().lower() or reviewer == profile:
-            return _block("Cross-review requires a different reviewer profile in lowercase without surrounding whitespace; "
+            return _block("Cross-review requires canonical builder and reviewer profile IDs "
+                          "(lowercase without surrounding whitespace) and a different reviewer; "
                           "ask the operator to check plugin settings.")
         try:
             return _builder_decision(ctx, tool_name, args, task, reviewer)

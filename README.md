@@ -56,9 +56,11 @@ build.
 
 In each participating profile's `config.yaml`, use the standard plugin settings
 namespace. `reviewers` adds or overrides entries in the built-in map. Use
-lowercase Hermes profile IDs without surrounding whitespace. An invalid casing
-or padding in the reviewer value, or a reviewer equal to the builder, blocks
-builder completion and handoff until corrected. Set the same `reviewers` map
+lowercase Hermes profile IDs without surrounding whitespace for both keys and
+values. A case or whitespace variant of a builder key blocks that builder's
+completion and handoff, even if the canonical key is also present. A reviewer
+value with invalid casing or padding, or a reviewer equal to the builder, also
+blocks those actions until corrected. Set the same `reviewers` map
 in every builder and every review target, and ensure each configured peer uses
 a different model from its builder. A profile listed only as a reviewer is
 subject to the reviewer rule on review runs but does not gain a builder review
@@ -77,11 +79,12 @@ plugins:
 ```
 
 `skip_cards` defaults to an empty list. An operator may add an exact
-`board/task-id` for a non-code card. Before allowing an attempt under that
-exception, the plugin records the authorization with `kanban_comment`. The
-comment does not imply the transition succeeded. An audit failure vetoes the
-action. A worker-supplied metadata field cannot grant an exception. Remove
-temporary entries once they are no longer needed.
+`board/task-id` for a non-code card. This permits direct `kanban_complete`
+only after the plugin records the authorization with `kanban_comment`. The
+comment does not imply the transition succeeded. An audit failure vetoes
+completion. If the builder requests review instead, the normal reviewer mapping
+still applies and no exception is audited. A worker-supplied metadata field
+cannot grant an exception. Remove temporary entries once they are no longer needed.
 
 ## Enforcement scope
 
