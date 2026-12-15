@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cross_review
@@ -25,8 +26,11 @@ class Context:
         return self.settings.get(key, default)
 
     def register_hook(self, name, callback):
-        assert name == "pre_tool_call"
-        self.callback = callback
+        if name == "pre_tool_call":
+            self.callback = callback
+
+    def register_tool(self, **kwargs):
+        pass
 
     def dispatch_tool(self, name, args):
         assert name == "kanban_comment"
@@ -142,6 +146,25 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(self.call('kanban_show'))
         del self.env['HERMES_KANBAN_TASK']
         self.assertIsNone(self.call(COMPLETE))
+
+    def test_explicit_lifecycle_calls_outside_worker_are_vetoed_for_governed_roles(self):
+        del self.env['HERMES_KANBAN_TASK']
+        host = SimpleNamespace(current_profile_name=lambda: self.env['HERMES_PROFILE'])
+        self.enterContext(patch.dict('sys.modules', {'hermes_cli.profiles': host}))
+        self.ctx.settings['reviewers'] = {'extra-code': 'review-only'}
+        self.ctx.settings['second_opinion_builders'] = ['wake-only']
+        for profile in (BUILDER, PEER, 'extra-code', 'review-only', 'wake-only'):
+            with self.subTest(profile=profile):
+                self.env['HERMES_PROFILE'] = profile
+                for tool in (COMPLETE, REVIEW):
+                    self.assertBlocked(self.call(tool, task_id=TASK), 'outside a Kanban worker')
+                self.assertIsNone(self.call(COMPLETE, task_id=None))
+        self.env['HERMES_PROFILE'] = 'default'
+        for tool in (COMPLETE, REVIEW):
+            self.assertIsNone(self.call(tool, task_id=TASK))
+        del self.ctx.settings['second_opinion_builders']
+        self.env['HERMES_PROFILE'] = 'basalt-qwen4'
+        self.assertBlocked(self.call(COMPLETE, task_id=TASK), 'outside a Kanban worker')
 
     def test_config_can_override_and_add_reviewers(self):
         self.ctx.settings['reviewers'] = {BUILDER: 'peer-two', 'operations': 'peer-three'}

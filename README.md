@@ -1,14 +1,16 @@
 # Hermes Cross Review
 
 Require independent review before a Kanban code worker can complete its card.
-The plugin uses Hermes Agent's native same-card review lane. It does not
-create a second card or call a model itself.
+The plugin uses Hermes Agent's native same-card review lane. For a blocked
+builder it can also queue a separate second opinion. The plugin itself does
+not call a model.
 
 ## Install
 
 Requires Hermes Agent v1.0.4. After rollout approval, install and enable the
-plugin in every builder and every review target, including targets that are
-not builders. Run the following with each of those profiles selected. Prefer
+plugin in every builder, every review target (including reviewer-only profiles),
+and `default`. Also load it in any other process expected to originate block
+transitions. Run the following with each of those profiles selected. Prefer
 pinning an approved revision with `--ref <commit-sha>` for production.
 
 ```sh
@@ -88,10 +90,12 @@ cannot grant an exception. Remove temporary entries once they are no longer need
 
 ## Enforcement scope
 
-This is a worker tool policy, not a board-wide access control system. It
-applies to `kanban_complete` and `kanban_request_review` in configured workers
-where the plugin is enabled. It does not intercept administrative CLI, API
-or dashboard transitions, or protect against removal of the plugin.
+This is a tool policy, not board-wide access control. Builder and reviewer
+profiles governed by the plugin cannot use `kanban_complete` or
+`kanban_request_review` with an explicit `task_id` outside a Kanban worker,
+even if their profile enables the `kanban` toolset. The wake allowlist also
+counts as governed for these nonworker calls. The plugin does not veto
+administrative CLI, API or dashboard transitions, or protect against its removal.
 
 Hermes sets a claimed card to `running` in both lanes. The plugin uses the
 worker's pinned database, task, run and claim identifiers to read the exact
@@ -113,6 +117,40 @@ that from an unconfigured start: it uses the built-in defaults and leaves
 additional profiles ungoverned. Verify configuration and the disposable-board
 checks above before dispatching production work with custom mappings.
 
+## Second opinions for blocked builders
+
+`second_opinion_builders` defaults to `claude-engineering`,
+`codex-engineering-qa`, `basalt-local`, `basalt-qwen4`, and `omlx-local`.
+Set it under `plugins.entries.hermes-cross-review.settings` to replace that
+list (`[]` disables wakeups). It is independent of the same-card reviewer map.
+
+On the post-commit `kanban_task_blocked` hook, an eligible card gets one
+board-local scratch card, **Zweitmeinung zu <id>**, assigned directly to `default`
+in `ready`. The card includes the original context and the last available run
+handoff. It has no dependency edges, creator-task inheritance, gateway
+subscription, or origin session. The worker uses `delegate_task` with
+`option: fable` (also `option: astra` for important cases), records a recommendation
+with `kanban_comment`, releases the original blockade, and completes its own card.
+The completion hook archives marked cards automatically.
+
+On `default`, make `delegate_task` and the `cross-review` plugin toolset available
+to Kanban workers, and configure the delegation backend to offer both routes.
+Hermes 1.0.4 restricts native `kanban_unblock` to orchestrator sessions. Instead,
+the worker uses `cross_review_kanban_unblock` with no arguments. This calls the
+same database transition but checks the active default claim and the original
+blockade again inside the write; it cannot release a different or newer blockade.
+The worker must not release the original card if it has no recommendation.
+
+The archived card retains the idempotency record keyed by original task ID and
+block event ID. Later blockades get one comment each routing them to cF, not a
+second opinion or an external notification. Same-kind repeats that Hermes sends
+to `triage` are parked as explicit `blocked` cards for cF; dependency waits are
+unchanged. Do not hard-delete retained opinion cards if you want deduplication
+to survive. The hooks are best effort: they log failures without undoing the
+source transition. There is no backfill for missed hooks or already-blocked
+cards. Hermes 1.0.4 paths that do not emit the lifecycle hooks (for example,
+initially blocked creation or dispatcher failure parking) are not covered.
+
 ## Test
 
 ```sh
@@ -120,5 +158,10 @@ python -m unittest discover -s tests -v
 coverage run -m unittest discover -s tests -v
 coverage report
 ```
+
+To check the pinned Hermes v1.0.4 contract with a disposable board and profile,
+put the Hermes source checkout on `PYTHONPATH` and run
+`python -B tests/native_hermes_104.py` using that checkout's Python environment.
+The probe uses no model, gateway, or production board.
 
 Licensed under Apache-2.0. Not affiliated with or endorsed by Nous Research.
