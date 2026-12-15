@@ -110,8 +110,11 @@ def register(ctx):
         if reviewers is not None:
             mapping = reviewers if profile in configured else DEFAULT_REVIEWERS
             reviewer = mapping.get(profile)
-        if not isinstance(reviewer, str) or not reviewer.strip() or reviewer == profile:
-            return _block("Cross-review could not resolve a peer reviewer; ask the operator to check plugin settings.")
+        # Hermes canonicalizes Kanban assignees. Require the configured spelling
+        # to be canonical too, so a case or whitespace variant cannot self-review.
+        if not isinstance(reviewer, str) or not reviewer or reviewer != reviewer.strip().lower() or reviewer == profile:
+            return _block("Cross-review requires a different reviewer profile in lowercase without surrounding whitespace; "
+                          "ask the operator to check plugin settings.")
         try:
             return _builder_decision(ctx, tool_name, args, task, reviewer)
         except Exception:

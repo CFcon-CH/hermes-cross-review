@@ -174,6 +174,16 @@ class WorkerTest(unittest.TestCase):
         self.ctx.settings['reviewers'] = False
         self.assertIsNone(self.call(COMPLETE))
 
+    def test_case_variant_of_builder_is_not_an_independent_reviewer(self):
+        reviewer = BUILDER.upper()
+        self.ctx.settings['reviewers'] = {BUILDER: reviewer}
+        self.assertBlocked(self.call(REVIEW, reviewer=reviewer), 'check plugin settings')
+
+    def test_padded_builder_name_is_not_an_independent_reviewer(self):
+        reviewer = f' {BUILDER} '
+        self.ctx.settings['reviewers'] = {BUILDER: reviewer}
+        self.assertBlocked(self.call(REVIEW, reviewer=reviewer), 'check plugin settings')
+
     def test_unreadable_or_stale_claim_fails_closed(self):
         with patch.dict(self.env, {'HERMES_KANBAN_RUN_ID': '11'}):
             self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'verify the active Kanban claim')
