@@ -6,15 +6,16 @@ create a second card or call a model itself.
 
 ## Install
 
-Requires Hermes Agent v1.0.4. After rollout approval, run the following with
-each governed profile selected. Prefer pinning an approved revision with
-`--ref <commit-sha>` for production.
+Requires Hermes Agent v1.0.4. After rollout approval, install and enable the
+plugin in every builder and every review target, including targets that are
+not builders. Run the following with each of those profiles selected. Prefer
+pinning an approved revision with `--ref <commit-sha>` for production.
 
 ```sh
 hermes plugins install https://github.com/CFcon-CH/hermes-cross-review --enable
 ```
 
-Set `plugins.isolation` to `in_process` in each governed profile:
+Set `plugins.isolation` to `in_process` in each participating profile:
 
 ```sh
 hermes config set plugins.isolation in_process
@@ -25,12 +26,12 @@ on other Python plugins before applying it. Restart the profile's worker
 runtime or start a fresh worker attempt to pick up installation or setting
 changes. There are no additional Python runtime dependencies.
 
-Before relying on the policy, use a disposable board to verify each governed
-profile (including additions): its worker must be denied direct completion and
-a wrong or omitted reviewer, and must be able to hand off to the configured
-peer. Verify that the peer can approve or request changes. A governed peer
-must also be denied a second handoff from its review run. Use unused test
-cards with no skip entries. `hermes plugins validate` checks the plugin
+Before dispatching production work, verify on a disposable board that each
+builder (including additions) is denied direct completion and handoffs with a
+missing or wrong reviewer, but can hand off to its configured peer. For every
+review target, including reviewer-only profiles, verify in a fresh review worker
+that it can approve or request changes but cannot hand the card off again.
+Use test cards with no skip entries. `hermes plugins validate` checks the
 package, but does not prove that a Kanban worker enforces the policy.
 
 ## Review workflow
@@ -47,19 +48,21 @@ and verification evidence. Missing or different reviewers are rejected without
 rewriting the request. In review, the peer looks for defects and opportunities
 to simplify the implementation, then approves with `kanban_complete` or sends
 it back with `kanban_request_changes`. The builder rule does not apply to those
-native verdicts. A governed reviewer cannot hand off the card for another
+native verdicts. A configured reviewer cannot hand off the card for another
 review from that review run. A reopened card needs a new review for the new
 build.
 
 ## Configure
 
-In each governed profile's `config.yaml`, use the standard plugin settings
+In each participating profile's `config.yaml`, use the standard plugin settings
 namespace. `reviewers` adds or overrides entries in the built-in map. Use
 lowercase Hermes profile IDs without surrounding whitespace. An invalid casing
 or padding in the reviewer value, or a reviewer equal to the builder, blocks
-builder completion and handoff until corrected. Set the same policy across
-governed profiles and ensure each configured peer actually uses a different
-model. Unmapped profiles are not governed.
+builder completion and handoff until corrected. Set the same `reviewers` map
+in every builder and every review target, and ensure each configured peer uses
+a different model from its builder. A profile listed only as a reviewer is
+subject to the reviewer rule on review runs but does not gain a builder review
+requirement. Profiles absent from both roles are not governed.
 
 ```yaml
 plugins:
@@ -68,7 +71,7 @@ plugins:
     hermes-cross-review:
       settings:
         reviewers:
-          extra-code-profile: claude-engineering
+          extra-code-profile: extra-review-profile
         skip_cards:
           - default/t_example
 ```
@@ -98,7 +101,9 @@ Once the hook has read an explicit reviewer entry, it requires that entry
 for the lifetime of the hook. If a later read fails or the entry disappears,
 the builder cannot finish or hand off until a valid entry is readable again.
 A built-in profile does not fall back to its default peer after losing an
-observed override, and an additional profile does not become ungoverned.
+observed override, and an additional builder does not become ungoverned.
+A reviewer-only profile the hook has already observed remains subject to the
+reviewer rule even if its entry disappears during the worker run.
 Start a fresh worker to apply an intentional removal. If Hermes returns
 missing settings before the hook sees the entry, the hook cannot distinguish
 that from an unconfigured start: it uses the built-in defaults and leaves

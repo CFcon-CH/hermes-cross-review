@@ -97,6 +97,32 @@ class WorkerTest(unittest.TestCase):
                 self.assertBlocked(self.call(REVIEW, **args), 'kanban_request_changes')
         self.assertEqual(self.ctx.comments, [])
 
+    def test_reviewer_only_peer_cannot_handoff_but_can_issue_verdicts(self):
+        peer = 'peer-two'
+        self.ctx.settings['reviewers'] = {BUILDER: peer}
+        self.assertIsNone(self.call(REVIEW, reviewer=peer))
+        self.env['HERMES_PROFILE'] = peer
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('UPDATE tasks SET assignee = ?', (peer,))
+        # Being a review target alone does not govern that profile's builds.
+        self.assertIsNone(self.call(COMPLETE))
+        self.assertIsNone(self.call(REVIEW, reviewer='operations'))
+
+        self.claim_review()
+        # A separate reviewer worker loads the same policy at startup.
+        cross_review.register(self.ctx)
+        for tool in (COMPLETE, 'kanban_request_changes'):
+            self.assertIsNone(self.call(tool))
+        self.assertBlocked(self.call(REVIEW, reviewer=BUILDER), 'kanban_request_changes')
+        self.ctx.settings.clear()
+        self.assertBlocked(self.call(REVIEW, reviewer=BUILDER), 'kanban_request_changes')
+        self.assertIsNone(self.call(COMPLETE))
+
+        self.env['HERMES_PROFILE'] = 'operations'
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET assignee = 'operations'")
+        self.assertIsNone(self.call(REVIEW, reviewer=BUILDER))
+
     def test_closed_older_review_is_not_an_approval_for_a_new_build(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("INSERT INTO task_events VALUES (NULL, ?, 11, 'claimed', ?)",
