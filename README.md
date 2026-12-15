@@ -91,13 +91,16 @@ v1.0.4; re-run the contract checks before upgrading Hermes. Fail-closed behavior
 is limited to policy errors handled by the active hook for governed workers.
 Hermes itself does not veto on an unhandled hook exception or a missing hook.
 
-An additional profile stays governed once the hook has read its mapping. If a
-later read fails or its entry disappears, the builder cannot finish or hand
-off until its mapping is readable again. Start a fresh worker to apply an
-intentional removal. If settings are unreadable before the hook ever sees an
-additional profile's mapping, the hook cannot distinguish it from an unmapped
-profile. Do not dispatch production work for additional profiles until their
-configuration and the disposable-board checks above are verified.
+Once the hook has read an explicit reviewer entry, it requires that entry
+for the lifetime of the hook. If a later read fails or the entry disappears,
+the builder cannot finish or hand off until a valid entry is readable again.
+A built-in profile does not fall back to its default peer after losing an
+observed override, and an additional profile does not become ungoverned.
+Start a fresh worker to apply an intentional removal. If Hermes returns
+missing settings before the hook sees the entry, the hook cannot distinguish
+that from an unconfigured start: it uses the built-in defaults and leaves
+additional profiles ungoverned. Verify configuration and the disposable-board
+checks above before dispatching production work with custom mappings.
 
 ## Test
 

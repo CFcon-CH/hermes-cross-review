@@ -143,6 +143,28 @@ class WorkerTest(unittest.TestCase):
         self.ctx.settings.clear()
         self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
 
+    def test_lost_builtin_override_does_not_fall_back_to_default(self):
+        for configured_at_start in (True, False):
+            with self.subTest(configured_at_start=configured_at_start):
+                self.ctx.settings.clear()
+                if configured_at_start:
+                    self.ctx.settings['reviewers'] = {BUILDER: 'configured-peer'}
+                cross_review.register(self.ctx)
+                if not configured_at_start:
+                    self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+                    self.ctx.settings['reviewers'] = {BUILDER: 'configured-peer'}
+                    self.assertIsNone(self.call(REVIEW, reviewer='configured-peer'))
+                for settings in ({}, {'reviewers': {'operations': PEER}}):
+                    self.ctx.settings = settings
+                    for reviewer in (PEER, 'configured-peer'):
+                        self.assertBlocked(self.call(REVIEW, reviewer=reviewer), 'check plugin settings')
+                    self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+                self.ctx.settings['reviewers'][BUILDER] = 'configured-peer'
+                self.assertIsNone(self.call(REVIEW, reviewer='configured-peer'))
+        self.ctx.settings.clear()
+        cross_review.register(self.ctx)
+        self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+
     def test_bad_mapping_fails_closed_for_builders_only(self):
         for setting in (False, {BUILDER: BUILDER}, {BUILDER: ''}, {BUILDER: 1}):
             with self.subTest(setting=setting):

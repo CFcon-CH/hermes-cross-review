@@ -41,11 +41,12 @@ def _review_run(task, profile):
     return json.loads(row[0]).get("source_status", "ready") == "review"
 
 
-def _reviewers(ctx):
+def _configured_reviewers(ctx):
     try:
-        return DEFAULT_REVIEWERS | ctx.get_config("reviewers", {})
+        reviewers = ctx.get_config("reviewers", {})
+        return reviewers if isinstance(reviewers, dict) else None
     except Exception:
-        return {}
+        return None
 
 
 def _audit_skip(ctx, task, board, tool_name):
@@ -81,9 +82,9 @@ def _builder_decision(ctx, tool_name, args, task, reviewer):
 
 def register(ctx):
     """Register the Hermes worker policy hook."""
-    # Once observed, a profile stays governed until this hook is reloaded.
-    # A failed read must not turn an additional builder into an unmapped one.
-    governed = set(DEFAULT_REVIEWERS) | _reviewers(ctx).keys()
+    # Remember explicit entries, including overrides of built-in profiles.
+    # Losing an observed entry must not enable a fallback or a direct finish.
+    configured = set(_configured_reviewers(ctx) or {})
 
     def guard(tool_name, args, **_context):
         if tool_name not in (COMPLETE, REQUEST_REVIEW):
@@ -92,9 +93,10 @@ def register(ctx):
         if not task:
             return None
         profile = os.environ.get("HERMES_PROFILE", "")
-        reviewers = _reviewers(ctx)
-        governed.update(reviewers)
-        if profile not in governed:
+        reviewers = _configured_reviewers(ctx)
+        if reviewers is not None:
+            configured.update(reviewers)
+        if profile not in configured and profile not in DEFAULT_REVIEWERS:
             return None
         try:
             review_run = _review_run(task, profile)
@@ -104,7 +106,10 @@ def register(ctx):
             if tool_name == COMPLETE:
                 return None
             return _block("Reviewers must use kanban_complete or kanban_request_changes, not kanban_request_review.")
-        reviewer = reviewers.get(profile)
+        reviewer = None
+        if reviewers is not None:
+            mapping = reviewers if profile in configured else DEFAULT_REVIEWERS
+            reviewer = mapping.get(profile)
         if not isinstance(reviewer, str) or not reviewer.strip() or reviewer == profile:
             return _block("Cross-review could not resolve a peer reviewer; ask the operator to check plugin settings.")
         try:
