@@ -2,7 +2,7 @@ name: hermes-cross-review
 version: 1.0.0
 manifest_version: 2
 requires_hermes: ">=1.0.4"
-description: Require independent same-card review for Kanban code workers.
+description: Require a named peer to review Kanban code work on the same card, with optional board-local second opinions for blocked builders.
 license: Apache-2.0
 provides_hooks:
   - pre_tool_call
