@@ -1,0 +1,31 @@
+# Local draft only. Do not submit as-is; see catalog-readiness.md.
+# Replace both placeholders with the same full 40-hex release commit.
+name: hermes-cross-review
+repo: https://github.com/CFcon-CH/hermes-cross-review
+sha: "<release-commit-sha>"
+subdir: ""
+title: Hermes Cross Review
+description: Require a named peer to review Kanban code work on the same card, with optional board-local second opinions for blocked builders.
+maintainer: CFcon-CH
+tier: community
+category: automation
+requires_hermes: ">=1.0.4"
+docs_url: https://github.com/CFcon-CH/hermes-cross-review#readme
+version: "1.0.0"
+image: "https://raw.githubusercontent.com/CFcon-CH/hermes-cross-review/<release-commit-sha>/assets/banner.png"
+screenshots: []
+readme: true
+platforms: [windows]
+known_issues:
+  - The review guard requires the profile-wide in-process plugin setting; administrative transitions are outside its scope.
+  - The plugin relies on Hermes 1.0.4 Kanban internals. Recheck worker behavior before upgrading Hermes.
+  - Only eligible worker-originated blocks with a lifecycle hook can queue an opinion; existing blocks are not backfilled.
+capabilities:
+  provides_tools:
+    - cross_review_kanban_unblock
+  provides_hooks:
+    - pre_tool_call
+    - kanban_task_blocked
+    - kanban_task_completed
+  provides_middleware: []
+  requires_env: []
