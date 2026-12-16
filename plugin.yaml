@@ -23,3 +23,19 @@ config_schema:
     type: list
     default: [claude-engineering, codex-engineering-qa, basalt-local, basalt-qwen4, omlx-local]
     description: Builder profiles eligible for an automatic second opinion on a blocked card; [] disables the wake path.
+  second_opinion_primary_model:
+    type: string
+    default: fable
+    description: Primary delegate_task option for a second opinion.
+  second_opinion_secondary_model:
+    type: string
+    default: astra
+    description: Additional delegate_task option for important decisions.
+  second_opinion_title:
+    type: string
+    default: "Zweitmeinung zu {task_id}"
+    description: Title template for the scratch card; supports the original card's {task_id}.
+  second_opinion_repeat_notice:
+    type: string
+    default: "Cross-review: erneute Blockade nach der Zweitmeinung; die Karte bleibt blockiert und geht an cF."
+    description: Comment text for later blockades; an episode identifier is appended automatically.

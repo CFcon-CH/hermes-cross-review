@@ -9,8 +9,7 @@ not call a model.
 
 Requires Hermes Agent v1.0.4. After rollout approval, install and enable the
 plugin in every builder, every review target (including reviewer-only profiles),
-and `default`. Also load it in any other process expected to originate block
-transitions. Run the following with each of those profiles selected. Prefer
+and `default`. Run the following with each of those profiles selected. Prefer
 pinning an approved revision with `--ref <commit-sha>` for production.
 
 ```sh
@@ -94,7 +93,8 @@ This is a tool policy, not board-wide access control. Builder and reviewer
 profiles governed by the plugin cannot use `kanban_complete` or
 `kanban_request_review` with an explicit `task_id` outside a Kanban worker,
 even if their profile enables the `kanban` toolset. The wake allowlist also
-counts as governed for these nonworker calls. The plugin does not veto
+counts as governed for these nonworker calls. If Hermes cannot resolve the active
+profile, the hook denies explicit lifecycle calls outside a worker. The plugin does not veto
 administrative CLI, API or dashboard transitions, or protect against its removal.
 
 Hermes sets a claimed card to `running` in both lanes. The plugin uses the
@@ -122,16 +122,25 @@ checks above before dispatching production work with custom mappings.
 `second_opinion_builders` defaults to `claude-engineering`,
 `codex-engineering-qa`, `basalt-local`, `basalt-qwen4`, and `omlx-local`.
 Set it under `plugins.entries.hermes-cross-review.settings` to replace that
-list (`[]` disables wakeups). It is independent of the same-card reviewer map.
+list (`[]` disables wakeups). Invalid entries are ignored. It is independent
+of the same-card reviewer map. The same settings support
+`second_opinion_primary_model` and `second_opinion_secondary_model` (delegation
+option names), `second_opinion_title` (with `{task_id}`), and
+`second_opinion_repeat_notice` (the text before the appended episode ID).
 
-On the post-commit `kanban_task_blocked` hook, an eligible card gets one
+On the post-commit `kanban_task_blocked` hook, a block from an eligible builder's
+own worker run on its pinned board gets one
 board-local scratch card, **Zweitmeinung zu <id>**, assigned directly to `default`
 in `ready`. The card includes the original context and the last available run
 handoff. It has no dependency edges, creator-task inheritance, gateway
 subscription, or origin session. The worker uses `delegate_task` with
 `option: fable` (also `option: astra` for important cases), records a recommendation
 with `kanban_comment`, releases the original blockade, and completes its own card.
-The completion hook archives marked cards automatically.
+Operator blocks, including explicit cross-board blocks, do not start a second
+opinion, even when Hermes records a run ID for them. The worker may comment on
+the original card but cannot target it with `kanban_complete` or
+`kanban_request_review`. The completion hook archives authentic opinion cards
+automatically; tenant and key alone are not sufficient without the plugin creator.
 
 On `default`, make `delegate_task` and the `cross-review` plugin toolset available
 to Kanban workers, and configure the delegation backend to offer both routes.

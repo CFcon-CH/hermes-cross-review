@@ -6,6 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 CONFIG = '''
 toolsets: [kanban, delegation, cross-review]
@@ -26,7 +27,7 @@ def main():
         if key not in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LANG'}:
             del os.environ[key]
     repo = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory(prefix='native-probe-', dir=repo.parent) as path:
+    with tempfile.TemporaryDirectory(prefix='native-probe-', dir=repo) as path:
         home = Path(path) / '.hermes'
         os.environ.update(HOME=path, USERPROFILE=path, HERMES_HOME=str(home), HERMES_KANBAN_BOARD='engineering')
         plugin = home / 'plugins' / 'hermes-cross-review'
@@ -39,7 +40,9 @@ def main():
 
 def run_probe(home):
     from agent.tool_executor import _pre_tool_block, _ToolCallRef
-    from hermes_cli import kanban_db as kb, kanban_db_connect as db, plugins
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as db
+    from hermes_cli import plugins
     from hermes_cli.kanban_db_boards import create_board
     from tools import kanban_tools as tools
     from tools.registry import registry
@@ -57,6 +60,17 @@ def run_probe(home):
         return _pre_tool_block(agent, _ToolCallRef(name, args, 'probe', 'call', []))[0]
 
     with db.connect_closing(board=board) as conn:
+        builder = 'codex-engineering-qa'
+        marker = 'cross-review-second-opinion'
+
+        def worker_pins(claim, profile):
+            assert claim is not None and claim.claim_lock is not None
+            return {
+                'HERMES_PROFILE': profile, 'HERMES_KANBAN_TASK': claim.id,
+                'HERMES_KANBAN_RUN_ID': str(claim.current_run_id), 'HERMES_KANBAN_CLAIM_LOCK': claim.claim_lock,
+                'HERMES_KANBAN_DB': str(kb.kanban_db_path(board)),
+            }
+
         def status(task_id):
             card = kb.get_task(conn, task_id)
             assert card is not None
@@ -82,19 +96,40 @@ def run_probe(home):
             assert veto(name, args | {'task_id': guarded}) is None
             print(f'{name}: native explicit call -> {target_status}; executor vetoes builder and reviewer-only profile')
 
-        source = kb.create_task(conn, title='Source', assignee='codex-engineering-qa')
+        for claim_first in (False, True):
+            operator_source = kb.create_task(conn, title='Operator block', assignee=builder)
+            if claim_first:
+                assert kb.claim_task(conn, operator_source, claimer='operator-fixture') is not None
+            assert kb.block_task(conn, operator_source, reason='Operator, not worker')
+            event = conn.execute("SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'blocked'",
+                                 (operator_source,)).fetchone()
+            assert event[0] is not None  # A non-null ID alone does not prove worker origin.
+        assert not kb.list_tasks(conn, tenant=marker)
+        print('Operator blocks: no opinions for either ready or claimed cards, even with a run ID')
+
+        source = kb.create_task(conn, title='Source', assignee=builder)
         claimed = kb.claim_task(conn, source, claimer='probe:1')
-        assert claimed is not None
-        assert kb.block_task(conn, source, reason='Review needed', expected_run_id=claimed.current_run_id)
-        cards = kb.list_tasks(conn, assignee='default', status='ready', tenant='cross-review-second-opinion')
-        assert len(cards) == 1
-        opinion = cards[0]
+        # No task_events write occurs between this create and the worker block except the create event itself.
+        next_block = conn.execute('SELECT MAX(id) + 2 FROM task_events').fetchone()[0]
+        key = f'{marker}:{source}:{next_block}'
+        with patch.dict(os.environ, worker_pins(claimed, builder)):
+            created = json.loads(tools._handle_create({'title': 'Marked fixture', 'assignee': 'default',
+                                                      'tenant': marker, 'idempotency_key': key}))
+            assert created['ok'], created
+            result = json.loads(tools._handle_block({'reason': 'Review needed', 'kind': 'needs_input'}))
+            assert result['ok'], result
+        cards = kb.list_tasks(conn, assignee='default', status='ready', tenant=marker)
+        assert len(cards) == 2 and {card.created_by for card in cards} == {builder, marker}, cards
+        assert {card.idempotency_key for card in cards} == {key}, cards
+        opinion = next(card for card in cards if card.created_by == marker)
+        print('Native create: tenant and key can match an opinion; separate created_by prevents impersonation')
         assert opinion.title == f'Zweitmeinung zu {source}' and opinion.session_id is None
         assert conn.execute('SELECT COUNT(*) FROM kanban_notify_subs WHERE task_id = ?', (opinion.id,)).fetchone()[0] == 0
         claimed = kb.claim_task(conn, opinion.id, claimer='probe:2', expect_assignee='default')
-        assert claimed is not None and claimed.claim_lock is not None
-        os.environ.update(HERMES_KANBAN_TASK=opinion.id, HERMES_KANBAN_CLAIM_LOCK=claimed.claim_lock,
-                          HERMES_KANBAN_RUN_ID=str(claimed.current_run_id), HERMES_KANBAN_DB=str(kb.kanban_db_path(board)))
+        os.environ.update(worker_pins(claimed, 'default'), HERMES_TENANT=marker)
+        for name in ('kanban_complete', 'kanban_request_review'):
+            assert 'current second-opinion card and board' in veto(name, {'task_id': source})
+        assert veto('kanban_complete', {'task_id': opinion.id, 'board': board}) is None
         assert not tools._check_kanban_orchestrator_mode()
         assert release.check_fn()
         toolsets = ['kanban', 'cross-review']
@@ -109,8 +144,14 @@ def run_probe(home):
         result = json.loads(raw) if isinstance(raw, str) else raw
         assert result['ok'] and status(source) == 'ready', result
         # Re-block before the second opinion completes: no race-created new card.
-        assert kb.block_task(conn, source, reason='Still blocked')
-        assert len(kb.list_tasks(conn, tenant='cross-review-second-opinion')) == 1
+        claimed = kb.claim_task(conn, source, claimer='probe:3')
+        with patch.dict(os.environ, worker_pins(claimed, builder)):
+            os.environ.pop('HERMES_TENANT')
+            result = json.loads(tools._handle_block({'reason': 'Still blocked', 'kind': 'needs_input'}))
+            assert result['ok'], result
+        assert len(kb.list_tasks(conn, tenant=marker)) == 2
+        assert conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'block_loop_detected'",
+                            (source,)).fetchone()
         assert any('cF' in comment.body for comment in kb.list_comments(conn, source))
         result = json.loads(tools._handle_complete({'summary': 'Recommendation recorded; original blockade released.'}))
         assert result['ok'] and status(opinion.id) == 'archived', result
