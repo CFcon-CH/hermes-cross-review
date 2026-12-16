@@ -153,7 +153,7 @@ class WorkerTest(unittest.TestCase):
         self.enterContext(patch.dict('sys.modules', {'hermes_cli.profiles': host}))
         self.ctx.settings['reviewers'] = {'extra-code': 'review-only'}
         self.ctx.settings['second_opinion_builders'] = ['wake-only']
-        for profile in (BUILDER, PEER, 'extra-code', 'review-only', 'wake-only'):
+        for profile in (BUILDER, PEER, 'extra-code', 'review-only', 'wake-only', f' {BUILDER.upper()} '):
             with self.subTest(profile=profile):
                 self.env['HERMES_PROFILE'] = profile
                 for tool in (COMPLETE, REVIEW):
@@ -165,6 +165,23 @@ class WorkerTest(unittest.TestCase):
         del self.ctx.settings['second_opinion_builders']
         self.env['HERMES_PROFILE'] = 'basalt-qwen4'
         self.assertBlocked(self.call(COMPLETE, task_id=TASK), 'outside a Kanban worker')
+
+    def test_outside_worker_profile_import_and_lookup_fail_closed(self):
+        del self.env['HERMES_KANBAN_TASK']
+        for host in (None, SimpleNamespace(current_profile_name=lambda: self.env['missing']),
+                     SimpleNamespace(current_profile_name=lambda: None)):
+            with (self.subTest(host=host), patch.dict('sys.modules', {'hermes_cli.profiles': host}),
+                  self.assertLogs(cross_review.__name__, 'ERROR')):
+                self.assertBlocked(self.call(COMPLETE, task_id=TASK), 'verify the active Hermes profile')
+
+    def test_second_opinion_worker_cannot_target_another_card_or_board(self):
+        self.env.update(HERMES_PROFILE='default', HERMES_TENANT=cross_review.second_opinion.MARKER)
+        for tool in (COMPLETE, REVIEW):
+            for args in ({'task_id': 'original'}, {'task_id': TASK, 'board': 'other'}):
+                self.assertBlocked(self.call(tool, **args), 'current second-opinion card and board')
+            self.assertIsNone(self.call(tool))
+            self.assertIsNone(self.call(tool, task_id=TASK, board='work'))
+        self.assertIsNone(self.call('kanban_comment', task_id='original'))
 
     def test_config_can_override_and_add_reviewers(self):
         self.ctx.settings['reviewers'] = {BUILDER: 'peer-two', 'operations': 'peer-three'}

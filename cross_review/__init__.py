@@ -1,6 +1,7 @@
 """Cross-review plugin for Hermes Agent kanban cards."""
 
 import json
+import logging
 import os
 import sqlite3
 from contextlib import closing
@@ -9,6 +10,7 @@ from pathlib import Path
 from . import second_opinion
 
 __version__ = "1.0.0"
+LOG = logging.getLogger(__name__)
 
 DEFAULT_REVIEWERS = {
     "codex-engineering-qa": "claude-engineering",
@@ -27,7 +29,10 @@ def _block(message):
 def _active_profile():
     from hermes_cli.profiles import current_profile_name
 
-    return current_profile_name()
+    profile = (current_profile_name() or "").strip().lower()
+    if not profile:
+        raise ValueError("Hermes profile is unknown")
+    return profile
 
 
 def _review_run(task, profile):
@@ -82,9 +87,13 @@ def _audit_skip(ctx, task, board):
         return False
 
 
+def _wrong_scope(args, task, board):
+    return args.get("task_id") not in (None, task) or args.get("board") not in (None, board)
+
+
 def _builder_decision(ctx, tool_name, args, task, reviewer):
     board = os.environ["HERMES_KANBAN_BOARD"]
-    if args.get("task_id") not in (None, task) or args.get("board") not in (None, board):
+    if _wrong_scope(args, task, board):
         return _block("Cross-review can only authorize the current worker card and board.")
     handoff = f"kanban_request_review(reviewer={reviewer})"
     if tool_name == REQUEST_REVIEW:
@@ -118,7 +127,11 @@ def register(ctx):
     def outside_worker(args):
         if args.get("task_id") is None:
             return None
-        profile = _active_profile()
+        try:
+            profile = _active_profile()
+        except Exception:
+            LOG.exception("Cannot verify Hermes profile for explicit lifecycle call outside Kanban")
+            return _block("Cross-review could not verify the active Hermes profile; explicit lifecycle call denied.")
         read_reviewers()
         governed = configured_builders | DEFAULT_REVIEWERS.keys() | review_targets
         governed |= second_opinion.configured_builders(ctx)
@@ -132,6 +145,9 @@ def register(ctx):
         task = os.environ.get("HERMES_KANBAN_TASK")
         if not task:
             return outside_worker(args)
+        if (os.environ.get("HERMES_TENANT") == second_opinion.MARKER
+                and _wrong_scope(args, task, os.environ.get("HERMES_KANBAN_BOARD"))):
+            return _block("Cross-review can only authorize the current second-opinion card and board.")
         profile = os.environ.get("HERMES_PROFILE", "")
         reviewers = read_reviewers()
         builder = profile in configured_builders or profile in DEFAULT_REVIEWERS

@@ -3,7 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,13 +25,14 @@ class Board:
         with self.connect() as conn:
             conn.executescript('''
                 CREATE TABLE tasks (id TEXT PRIMARY KEY, title, assignee, status, tenant,
-                                    idempotency_key, result, current_run_id INTEGER, claim_lock, body);
+                                    idempotency_key, result, current_run_id INTEGER, claim_lock, body,
+                                    claim_expires, worker_pid, worker_started_at, created_by);
                 CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id, summary, outcome);
                 CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id, run_id, kind,
                                           payload DEFAULT '{}', created_at DEFAULT 0);
                 CREATE TABLE task_comments (task_id, author, body);
                 INSERT INTO tasks VALUES ('t_source', 'Example', 'codex-engineering-qa',
-                    'blocked', NULL, NULL, 'Old result', NULL, NULL, NULL);
+                    'blocked', NULL, NULL, 'Old result', NULL, NULL, NULL, NULL, NULL, NULL, 'user');
                 INSERT INTO task_runs VALUES (1, 't_source', 'Last handoff', 'review_requested');
                 INSERT INTO task_runs VALUES (2, 't_source', 'Current block reason', 'blocked');
                 INSERT INTO task_events (task_id, run_id, kind) VALUES ('t_source', 2, 'blocked');
@@ -53,11 +54,18 @@ class Board:
     connect_closing = connect
 
     def create_task(self, conn, *, title, body, assignee, created_by, workspace_kind,
-                    tenant, idempotency_key, board):
+                    tenant, board, idempotency_key=None):
         assert conn.in_transaction and board == BOARD and workspace_kind == 'scratch'
         assert created_by == opinion.MARKER
-        conn.execute("INSERT INTO tasks VALUES ('t_opinion', ?, ?, 'ready', ?, ?, NULL, NULL, NULL, ?)",
-                     (title, assignee, tenant, idempotency_key, body))
+        if idempotency_key:
+            prior = conn.execute("SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived'",
+                                 (idempotency_key,)).fetchone()
+            if prior:
+                return prior[0]
+        conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, idempotency_key, body, created_by) "
+                     "VALUES ('t_opinion', ?, ?, 'ready', ?, ?, ?, ?)",
+                     (title, assignee, tenant, idempotency_key, body, created_by))
+        return 't_opinion'
 
     def add_comment(self, conn, task_id, author, body):
         assert conn.in_transaction
@@ -117,10 +125,15 @@ class SecondOpinionTest(unittest.TestCase):
         }))
         opinion.register(self.ctx)
 
-    def block(self, **kw):
-        fields = dict(task_id=SOURCE, board=BOARD, assignee=BUILDER, run_id=2,
-                      profile_name='different-launcher', reason='No source')
-        self.ctx.hooks['kanban_task_blocked'](**(fields | kw))
+    def block(self, *, operator=False, **kw):
+        fields = {'task_id': SOURCE, 'board': BOARD, 'assignee': BUILDER, 'run_id': 2,
+                  'profile_name': 'different-launcher', 'reason': 'No source'} | kw
+        pins = {} if operator else {
+            'HERMES_KANBAN_TASK': fields['task_id'], 'HERMES_KANBAN_BOARD': fields['board'],
+            'HERMES_KANBAN_RUN_ID': str(fields['run_id']), 'HERMES_PROFILE': fields['assignee'],
+        }
+        with patch.dict(self.env, pins):
+            self.ctx.hooks['kanban_task_blocked'](**fields)
 
     def complete(self, task_id='t_opinion'):
         self.ctx.hooks['kanban_task_completed'](task_id=task_id, board=BOARD, assignee='default',
@@ -150,19 +163,36 @@ class SecondOpinionTest(unittest.TestCase):
                       'delegate_task', 'fable', 'astra', 'kanban_comment', 'kanban_unblock', 'kanban_complete'):
             self.assertIn(value, task['body'])
 
+    def test_foreign_creator_cannot_poison_dedup_even_with_exact_key(self):
+        key = f'{opinion.MARKER}:{SOURCE}:1'
+        self.board.execute("INSERT INTO tasks (id, tenant, idempotency_key, status, created_by) "
+                           "VALUES ('lookalike', ?, ?, 'ready', ?)", (opinion.MARKER, key, BUILDER))
+        self.block()
+        self.assertEqual(self.board.execute("SELECT idempotency_key FROM tasks WHERE id = 't_opinion'")[0][0], key)
+
+    def test_foreign_creator_cannot_release_or_be_archived(self):
+        self.claim_opinion()
+        self.board.execute("UPDATE tasks SET created_by = ? WHERE id = 't_opinion'", (BUILDER,))
+        self.assertFalse(self.ctx.tool['check_fn']())
+        self.assertFalse(self.release()['ok'])
+        self.board.execute("UPDATE tasks SET status = 'done' WHERE id = 't_opinion'")
+        self.complete()
+        self.assertEqual(self.board.execute("SELECT status FROM tasks WHERE id = 't_opinion'")[0][0], 'done')
+
     def test_filters_nonbuilders_stale_rows_and_marked_cards(self):
         self.block(assignee='default')
         self.block(task_id='missing')
         self.board.execute("UPDATE tasks SET status = 'todo'")
         self.block()
-        self.board.execute("UPDATE tasks SET status = 'blocked', tenant = ?", (opinion.MARKER,))
+        self.board.execute("UPDATE tasks SET status = 'blocked', tenant = ?, created_by = ?",
+                           (opinion.MARKER, opinion.MARKER))
         self.block()
         self.board.execute("UPDATE tasks SET tenant = NULL, assignee = 'another'")
         self.block()
         self.assertEqual(len(self.board.execute('SELECT id FROM tasks')), 1)
 
     def test_builder_config_and_handoff_fallback(self):
-        self.ctx.settings['second_opinion_builders'] = ['other-code']
+        self.ctx.settings['second_opinion_builders'] = [None, 8, '   ', ' Other-Code ']
         self.block()
         self.board.execute("DELETE FROM task_runs")
         self.board.execute("UPDATE tasks SET assignee = 'other-code'")
@@ -174,6 +204,35 @@ class SecondOpinionTest(unittest.TestCase):
         self.board.execute('UPDATE tasks SET result = NULL')
         self.block()
         self.assertIn('No previous handoff', self.board.execute("SELECT body FROM tasks WHERE id = 't_opinion'")[0][0])
+
+    def test_handoff_with_null_outcome_is_available(self):
+        self.board.execute("UPDATE task_runs SET outcome = NULL WHERE id = 1")
+        self.block()
+        self.assertIn('Last handoff', self.board.execute("SELECT body FROM tasks WHERE id = 't_opinion'")[0][0])
+
+    def test_model_routes_title_and_repeat_notice_are_configurable(self):
+        self.ctx.settings.update(second_opinion_primary_model='primary-route', second_opinion_secondary_model='extra-route',
+                                 second_opinion_title='Opinion on {task_id}', second_opinion_repeat_notice='Escalate')
+        self.block()
+        self.board.repeat_block()
+        self.block(run_id=3)
+        self.ctx.settings['second_opinion_repeat_notice'] = 'Changed notice'
+        self.block(run_id=3)
+        row, = self.board.execute("SELECT title, body FROM tasks WHERE id = 't_opinion'")
+        self.assertEqual(row['title'], f'Opinion on {SOURCE}')
+        self.assertIn('option: primary-route', row['body'])
+        self.assertIn('option: extra-route', row['body'])
+        comment, = self.board.execute('SELECT body FROM task_comments')
+        self.assertTrue(comment[0].startswith('Escalate ('))
+
+    def test_release_parses_task_id_containing_a_colon(self):
+        self.claim_opinion()
+        source = f'{SOURCE}:suffix'
+        self.board.execute('UPDATE tasks SET id = ? WHERE id = ?', (source, SOURCE))
+        self.board.execute('UPDATE task_events SET task_id = ?', (source,))
+        self.board.execute("UPDATE tasks SET idempotency_key = ? WHERE id = 't_opinion'",
+                           (f'{opinion.MARKER}:{source}:1',))
+        self.assertTrue(self.release()['ok'])
 
     def test_archive_and_escalate_once_per_later_blockade(self):
         self.block()
@@ -204,11 +263,14 @@ class SecondOpinionTest(unittest.TestCase):
         self.board.execute("UPDATE tasks SET status = 'blocked'")
         self.board.execute("UPDATE task_events SET kind = 'blocked'")
         self.block()
-        self.board.execute("UPDATE tasks SET status = 'triage' WHERE id = 't_source'")
+        self.board.execute("UPDATE tasks SET status = 'triage', current_run_id = 3, claim_lock = 'old', "
+                           "claim_expires = 1, worker_pid = 5, worker_started_at = 'old' WHERE id = 't_source'")
         self.board.execute("INSERT INTO task_events (task_id, run_id, kind) VALUES ('t_source', 3, 'block_loop_detected')")
         self.block(run_id=3)
         self.block(run_id=3)
-        self.assertEqual(self.board.execute("SELECT status FROM tasks WHERE id = 't_source'")[0][0], 'blocked')
+        row, = self.board.execute("SELECT status, current_run_id, claim_lock, claim_expires, worker_pid, "
+                                  "worker_started_at FROM tasks WHERE id = 't_source'")
+        self.assertEqual(tuple(row), ('blocked', None, None, None, None, None))
         self.assertEqual(len(self.board.execute('SELECT * FROM task_comments')), 1)
 
     def test_hook_errors_log_without_propagation(self):
@@ -253,6 +315,19 @@ class SecondOpinionTest(unittest.TestCase):
             self.complete()
         self.assertEqual(self.board.execute("SELECT status FROM tasks WHERE id = 't_opinion'")[0][0], 'ready')
 
+    def test_temporary_triggers_removed_even_when_native_transitions_abort(self):
+        self.claim_opinion()
+        self.board.release_race = self.board.archive_race = True
+        with self.board.connect() as conn, patch.object(self.board, 'connect_closing', return_value=nullcontext(conn)):
+            self.board.execute("UPDATE tasks SET status = 'done' WHERE id = 't_opinion'")
+            with self.assertLogs(opinion.__name__, 'ERROR'):
+                self.complete()
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_temp_master WHERE type = 'trigger'").fetchall(), [])
+            self.board.execute("UPDATE tasks SET status = 'running' WHERE id = 't_opinion'")
+            with self.assertLogs(opinion.__name__, 'ERROR'):
+                self.assertFalse(self.release()['ok'])
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_temp_master WHERE type = 'trigger'").fetchall(), [])
+
     def test_release_fails_closed_on_unavailable_board_and_rejects_target_override(self):
         self.claim_opinion()
         handler = self.ctx.tool['handler']
@@ -267,4 +342,10 @@ class SecondOpinionTest(unittest.TestCase):
     def test_block_event_missing(self):
         self.board.execute('DELETE FROM task_events')
         self.block()
+        self.assertEqual(len(self.board.execute('SELECT id FROM tasks')), 1)
+
+    def test_operator_blocks_do_not_wake_even_with_a_synthesized_run(self):
+        self.block(operator=True)
+        self.board.execute('UPDATE task_events SET run_id = NULL')
+        self.block(operator=True, run_id=None)
         self.assertEqual(len(self.board.execute('SELECT id FROM tasks')), 1)
