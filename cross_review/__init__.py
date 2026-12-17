@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import second_opinion
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 LOG = logging.getLogger(__name__)
 
 DEFAULT_REVIEWERS = {
@@ -75,16 +75,41 @@ def _configured_reviewers(ctx):
         return None
 
 
-def _audit_skip(ctx, task, board):
+def _audit_comment(ctx, task, board, body):
     try:
         response = ctx.dispatch_tool("kanban_comment", {
             "task_id": task,
             "board": board,
-            "body": "Cross-review: operator-configured non-code exception authorizes an attempt at kanban_complete.",
+            "body": body,
         })
         return json.loads(response).get("ok") is True
     except Exception:
         return False
+
+
+def _prepare_review_handoff(ctx, task, board):
+    try:
+        from hermes_cli.kanban_db import get_task, set_model_override
+        from hermes_cli.kanban_db_connect import connect
+
+        with closing(connect(Path(os.environ["HERMES_KANBAN_DB"]))) as conn:
+            card = get_task(conn, task)
+            if card is None:
+                raise ValueError("Current card not found")
+            if not (card.model_override or card.provider_override):
+                return None
+            if not set_model_override(conn, task, None):
+                raise RuntimeError("Hermes did not clear the override")
+    except Exception:
+        LOG.exception("Cannot verify or clear the Kanban model override before review")
+        return _block("Cross-review could not read or clear the card's model override; "
+                      "ask the operator to check the Kanban board, then retry the handoff.")
+
+    pin = f"model {card.model_override}" if card.model_override else f"provider {card.provider_override}"
+    if not _audit_comment(ctx, task, board, f"Cross-review: cleared pinned {pin} before review."):
+        # The override is already cleared. Do not restore the builder's pin on an audit failure.
+        LOG.warning("Cross-review could not record the cleared model override via kanban_comment")
+    return None
 
 
 def _wrong_scope(args, task, board):
@@ -97,12 +122,15 @@ def _builder_decision(ctx, tool_name, args, task, reviewer):
         return _block("Cross-review can only authorize the current worker card and board.")
     handoff = f"kanban_request_review(reviewer={reviewer})"
     if tool_name == REQUEST_REVIEW:
-        return None if args.get("reviewer") == reviewer else _block(f"Request review with {handoff}.")
+        if args.get("reviewer") != reviewer:
+            return _block(f"Request review with {handoff}.")
+        return _prepare_review_handoff(ctx, task, board)
     skip_cards = ctx.get_config("skip_cards", [])
     if not isinstance(skip_cards, list):
         return _block("Cross-review could not read skip_cards; ask the operator to check plugin settings.")
     if f"{board}/{task}" in skip_cards:
-        if _audit_skip(ctx, task, board):
+        if _audit_comment(ctx, task, board,
+                          "Cross-review: operator-configured non-code exception authorizes an attempt at kanban_complete."):
             return None
         return _block("Cross-review could not record the non-code exception via kanban_comment.")
     return _block(f"Code cards end with {handoff}")
