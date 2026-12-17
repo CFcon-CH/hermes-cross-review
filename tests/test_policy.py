@@ -5,7 +5,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cross_review
 
@@ -52,14 +52,41 @@ class WorkerTest(unittest.TestCase):
         }, clear=True))
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.executescript("""
-                CREATE TABLE tasks (id, assignee, status, current_run_id, claim_lock);
+                CREATE TABLE tasks (id, assignee, status, current_run_id, claim_lock, model_override, provider_override);
                 CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id, run_id, kind, payload);
             """)
-            conn.execute("INSERT INTO tasks VALUES (?, ?, 'running', 12, 'fixture:1')", (TASK, BUILDER))
+            conn.execute("INSERT INTO tasks VALUES (?, ?, 'running', 12, 'fixture:1', NULL, NULL)", (TASK, BUILDER))
             conn.execute("INSERT INTO task_events VALUES (NULL, ?, 12, 'claimed', ?)",
                          (TASK, '{}'))
+        self.connect = Mock(side_effect=sqlite3.connect)
+        self.get_task = Mock(side_effect=self.read_card)
+        self.clear_override = Mock(side_effect=self.set_model_override)
+        self.host = SimpleNamespace(get_task=self.get_task, set_model_override=self.clear_override)
+        self.host_connection = SimpleNamespace(connect=self.connect)
+        self.enterContext(patch.dict('sys.modules', {
+            'hermes_cli.kanban_db_connect': self.host_connection,
+            'hermes_cli.kanban_db': self.host,
+        }))
         self.ctx = Context()
         cross_review.register(self.ctx)
+
+    @staticmethod
+    def read_card(conn, task):
+        model, provider = conn.execute(
+            'SELECT model_override, provider_override FROM tasks WHERE id = ?', (task,),
+        ).fetchone()
+        return SimpleNamespace(model_override=model, provider_override=provider)
+
+    @staticmethod
+    def set_model_override(conn, task, model, provider=None):
+        with conn:
+            conn.execute('UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?',
+                         (model, provider, task))
+        return True
+
+    def pin(self, model, provider):
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.set_model_override(conn, TASK, model, provider)
 
     def call(self, tool, **args):
         return self.ctx.callback(tool_name=tool, args=args, session_id="test")
@@ -71,6 +98,70 @@ class WorkerTest(unittest.TestCase):
 
     def test_builder_must_handoff_instead_of_completing(self):
         self.assertBlocked(self.call(COMPLETE), f"Code cards end with kanban_request_review(reviewer={PEER})")
+
+    def test_authorized_handoff_clears_pins_before_commenting(self):
+        dispatch = self.ctx.dispatch_tool
+
+        def record(name, args):
+            with closing(sqlite3.connect(self.db)) as conn:
+                self.assertEqual(vars(self.read_card(conn, TASK)),
+                                 {'model_override': None, 'provider_override': None})
+            return dispatch(name, args)
+
+        for model, provider, label in (
+            ('builder-model', 'fixture-provider', 'builder-model'),
+            ('builder-model', None, 'builder-model'),
+            (None, 'fixture-provider', 'fixture-provider'),
+        ):
+            with self.subTest(model=model, provider=provider):
+                self.pin(model, provider)
+                with patch.object(self.ctx, 'dispatch_tool', side_effect=record) as audit:
+                    self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+                audit.assert_called_once()
+                comment = self.ctx.comments[-1]
+                self.assertEqual((comment['board'], comment['task_id']), ('work', TASK))
+                self.assertIn(label, comment['body'])
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    self.get_task.call_args.args[0].execute('SELECT 1')
+
+    def test_unpinned_handoff_does_not_write_an_override_or_comment(self):
+        self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+        self.clear_override.assert_not_called()
+        self.assertEqual(self.ctx.comments, [])
+
+    def test_denied_handoffs_never_open_the_board_for_override_changes(self):
+        self.pin('builder-model', 'fixture-provider')
+        self.assertBlocked(self.call(REVIEW, reviewer=BUILDER), f'reviewer={PEER}')
+        self.assertBlocked(self.call(REVIEW, reviewer=PEER, board='other'), 'worker card and board')
+        self.claim_review()
+        self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'kanban_request_changes')
+        self.connect.assert_not_called()
+        self.assertEqual(self.ctx.comments, [])
+
+    def test_override_read_and_clear_errors_veto_handoff_without_a_comment(self):
+        self.pin('builder-model', 'fixture-provider')
+        for host, name, replacement in (
+            (self.host_connection, 'connect', Mock(side_effect=OSError('unavailable'))),
+            (self.host, 'get_task', Mock(return_value=None)),
+            (self.host, 'get_task', Mock(side_effect=OSError('read failed'))),
+            (self.host, 'set_model_override', Mock(return_value=False)),
+            (self.host, 'set_model_override', Mock(side_effect=OSError('write failed'))),
+        ):
+            with (self.subTest(operation=name), patch.object(host, name, replacement),
+                  self.assertLogs(cross_review.__name__, 'ERROR')):
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'ask the operator to check the Kanban board')
+        self.assertEqual(self.ctx.comments, [])
+
+    def test_override_comment_failure_warns_without_restoring_the_pin(self):
+        for response in ('{"ok": false}', 'invalid JSON'):
+            with self.subTest(response=response):
+                self.pin('builder-model', None)
+                self.ctx.reply = response
+                with self.assertLogs(cross_review.__name__, 'WARNING') as logs:
+                    self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+                self.assertIn('could not record', logs.output[0])
+                with closing(sqlite3.connect(self.db)) as conn:
+                    self.assertIsNone(self.read_card(conn, TASK).model_override)
 
     def test_missing_and_wrong_reviewer_are_vetoed_without_rewrite(self):
         for args in ({}, {'reviewer': BUILDER}):

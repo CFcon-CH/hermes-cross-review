@@ -23,6 +23,8 @@ hermes config set plugins.isolation in_process
 
 A builder ends code work with `kanban_request_review`, naming its configured `reviewer` and supplying the summary and verification evidence. Hermes rejects a missing or incorrect reviewer rather than silently substituting one. The peer uses `kanban_complete` to approve or `kanban_request_changes` to return the work. A reopened build needs a fresh review. A profile used only as a reviewer does not acquire a builder requirement.
 
+At review handoff, the plugin clears any model and provider pinned to the card and records the change in a board comment. The reviewer runs on its own profile model instead of inheriting the builder's pin.
+
 Use the following structure in each participating profile's `config.yaml`; the profile names and card reference here are examples:
 
 ```yaml
