@@ -56,24 +56,22 @@ def _claim(conn, task, profile):
 
 
 def _configured_reviewers(ctx):
-    try:
-        reviewers = ctx.get_config("reviewers", {})
-        if not isinstance(reviewers, dict):
-            return None
-        entries = {}
-        for key, peer in reviewers.items():
-            if not isinstance(key, str):
-                continue  # Cannot name a Hermes profile.
-            profile = key.strip().lower()
-            # Invalid spelling poisons that profile's override regardless of
-            # order, including if the canonical spelling is also present.
-            if key != profile:
-                entries[profile] = None
-            else:
-                entries.setdefault(profile, peer)
-        return entries
-    except contained():
+    """Return the reviewer entries, or None for a malformed setting. Raise if the setting is unreadable."""
+    reviewers = ctx.get_config("reviewers", {})
+    if not isinstance(reviewers, dict):
         return None
+    entries = {}
+    for key, peer in reviewers.items():
+        if not isinstance(key, str):
+            continue  # Cannot name a Hermes profile.
+        profile = key.strip().lower()
+        # Invalid spelling poisons that profile's override regardless of
+        # order, including if the canonical spelling is also present.
+        if key != profile:
+            entries[profile] = None
+        else:
+            entries.setdefault(profile, peer)
+    return entries
 
 
 def _audit_comment(ctx, task, board, body):
@@ -160,11 +158,16 @@ def register(ctx):
     review_targets = set(DEFAULT_REVIEWERS.values())
 
     def read_reviewers():
-        reviewers = _configured_reviewers(ctx)
+        """Return the reviewer entries (None if unusable) and whether the setting was readable."""
+        try:
+            reviewers = _configured_reviewers(ctx)
+        except contained():
+            # Unreadable settings cannot show that a profile is ungoverned.
+            return None, False
         entries = reviewers or {}
         configured_builders.update(entries)
         review_targets.update(peer for peer in entries.values() if isinstance(peer, str) and peer)
-        return reviewers
+        return reviewers, True
 
     read_reviewers()
 
@@ -176,10 +179,9 @@ def register(ctx):
         except contained():
             LOG.exception("Cannot verify Hermes profile for explicit lifecycle call outside Kanban")
             return _block("Cross-review could not verify the active Hermes profile; explicit lifecycle call denied.")
-        read_reviewers()
+        _, readable = read_reviewers()
         governed = configured_builders | DEFAULT_REVIEWERS.keys() | review_targets
-        governed |= second_opinion.configured_builders(ctx)
-        if profile in governed:
+        if not readable or profile in governed or profile in second_opinion.configured_builders(ctx):
             return _block("Cross-review denies explicit lifecycle calls outside a Kanban worker for this profile.")
         return None
 
@@ -193,8 +195,9 @@ def register(ctx):
                 and _wrong_scope(args, task, os.environ.get("HERMES_KANBAN_BOARD"))):
             return _block("Cross-review can only authorize the current second-opinion card and board.")
         profile = os.environ.get("HERMES_PROFILE", "")
-        reviewers = read_reviewers()
-        builder = profile in configured_builders or profile in DEFAULT_REVIEWERS
+        reviewers, readable = read_reviewers()
+        # Fail closed: an unreadable setting may map this profile as a builder.
+        builder = not readable or profile in configured_builders or profile in DEFAULT_REVIEWERS
         if not builder and profile not in review_targets:
             return None
         try:

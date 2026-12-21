@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -290,6 +291,42 @@ class WorkerTest(unittest.TestCase):
         self.claim()
         self.assertIsNone(self.call(COMPLETE))
 
+    def test_change_present_at_the_claim_needs_review_after_its_removal(self):
+        run = self.git_workspace()
+        tracked, leftover = self.workspace / 'tracked.py', self.workspace / 'leftover.py'
+
+        def modify(flag):
+            run('update-index', flag, 'tracked.py')
+            tracked.write_text('value = 2\n', encoding='utf-8')
+
+        def restore():
+            run('update-index', '--no-assume-unchanged', 'tracked.py')
+            run('checkout', '-q', '--', 'tracked.py')
+
+        # Each change exists at the claim, so the run that removes it changed the workspace.
+        for name, dirty, undo in (('untracked', leftover.touch, leftover.unlink),
+                                  ('modified', partial(modify, '--no-assume-unchanged'), restore),
+                                  ('hidden', partial(modify, '--assume-unchanged'), restore)):
+            with self.subTest(name):
+                dirty()
+                self.reclaim()
+                undo()
+                self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        self.reclaim()
+        self.assertIsNone(self.call(COMPLETE))
+
+    def test_baseline_from_an_older_plugin_never_proves_a_clean_claim(self):
+        self.git_workspace()
+        self.claim()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('ALTER TABLE cross_review_baselines DROP COLUMN clean')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        # A later claim adds the column but keeps the older row without a clean claim.
+        self.claim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        self.reclaim()
+        self.assertIsNone(self.call(COMPLETE))
+
     def test_named_branch_or_unpublished_head_needs_review_despite_a_baseline(self):
         run = self.git_workspace()
         run('checkout', '-q', '-b', 'topic')
@@ -491,8 +528,18 @@ class WorkerTest(unittest.TestCase):
             self.assertIsNone(self.call(REVIEW, reviewer=PEER))
             dispatch.assert_called_once_with('budget_status', {})
 
-    def assertFallbackPark(self, dispatch, start):
-        until = datetime.fromisoformat(dispatch.call_args.args[1]['until'])
+    def park(self, status):
+        """Request review with this budget_status result; assert the park and return its deadline."""
+        if not isinstance(status, str):
+            status = json.dumps({'runtimes': status})
+        with patch.object(self.ctx, 'dispatch_tool', side_effect=[
+                status, json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch:
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+        return dispatch.call_args.args[1]['until']
+
+    def assertFallbackPark(self, status):
+        start = datetime.now(UTC).replace(microsecond=0)
+        until = datetime.fromisoformat(self.park(status))
         self.assertLessEqual(start + timedelta(hours=1), until)
         self.assertLessEqual(until, datetime.now(UTC) + timedelta(hours=1))
 
@@ -504,38 +551,33 @@ class WorkerTest(unittest.TestCase):
                        'windows': [window('critical', '2090-01-03T00:00:00Z')]}
             if detail is not None:
                 reading['profile_details'] = detail
-            start = datetime.now(UTC).replace(microsecond=0)
-            with (self.subTest(detail=detail), patch.object(self.ctx, 'dispatch_tool', side_effect=[
-                    json.dumps({'runtimes': {'claude': reading}}),
-                    json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch):
-                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
-            self.assertFallbackPark(dispatch, start)
+            with self.subTest(detail=detail):
+                self.assertFallbackPark({'claude': reading})
         self.connect.assert_not_called()
+
+    def test_malformed_budget_data_never_lifts_or_shortens_a_confirmed_hold(self):
+        soon = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+        # Malformed readings of other runtimes are skipped rather than ending the search.
+        malformed = {'broken': ['profiles'], 'partial': {'profiles': None}}
+        for detail in (['not a mapping'], 'critical', 7, {PEER: 'soon'}, {PEER: ['2090-01-03T00:00:00Z']},
+                       {PEER: {'resets_at': {'at': '2090-01-03T00:00:00Z'}}}):
+            for rule in ({}, {f'work/{PEER}': soon}):
+                self.ctx.settings['review_holds'] = rule
+                reading = {'state': 'critical', 'profiles': {PEER: 'critical'}, 'profile_details': detail}
+                with self.subTest(detail=detail, rule=rule):
+                    self.assertFallbackPark(malformed | {'claude': reading})
 
     def test_budget_status_profile_reset_sets_the_park_without_reading_hermes_config(self):
         # Budget Guard resolves the reviewer's model and reset; cross-review never reads Hermes config.
-        for sonnet_reset in ('2090-01-03T00:00:00+00:00', None):
-            start = datetime.now(UTC).replace(microsecond=0)
-            with (self.subTest(sonnet_reset=sonnet_reset),
-                  patch.dict('sys.modules', {'hermes_cli.config': None}),
-                  patch.object(self.ctx, 'dispatch_tool', side_effect=[
-                      budget_status(sonnet_reset), json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})
-                  ]) as dispatch):
-                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
-                if sonnet_reset:
-                    self.assertEqual(dispatch.call_args.args[1]['until'], sonnet_reset)
-                else:
-                    self.assertFallbackPark(dispatch, start)
+        with patch.dict('sys.modules', {'hermes_cli.config': None}):
+            self.assertEqual(self.park(budget_status('2090-01-03T00:00:00+00:00')), '2090-01-03T00:00:00+00:00')
+            self.assertFallbackPark(budget_status(None))
 
     def test_reviewer_profile_state_decides_over_runtime_state(self):
         model_limited = {'state': 'ok', 'profiles': {PEER: 'exhausted'}, 'windows': [
             window('ok', '2090-01-01T00:00:00Z'), window('exhausted', '2090-01-03T00:00:00Z')],
             'profile_details': {PEER: {'model': 'sonnet', 'resets_at': '2090-01-03T00:00:00Z'}}}
-        with patch.object(self.ctx, 'dispatch_tool', side_effect=[
-                json.dumps({'runtimes': {'claude': model_limited}}),
-                json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch:
-            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
-        self.assertEqual(dispatch.call_args.args[1]['until'], '2090-01-03T00:00:00+00:00')
+        self.assertEqual(self.park({'claude': model_limited}), '2090-01-03T00:00:00+00:00')
         on_credits = model_limited | {'state': 'exhausted', 'profiles': {PEER: 'on_credits'}}
         with patch.object(self.ctx, 'dispatch_tool', return_value=json.dumps({'runtimes': {'claude': on_credits}})):
             self.assertIsNone(self.call(REVIEW, reviewer=PEER))
@@ -547,11 +589,8 @@ class WorkerTest(unittest.TestCase):
             reading = {'state': 'exhausted', 'profiles': {PEER: 'exhausted'},
                        'profile_details': {PEER: {'model': None, 'resets_at': budget}}}
             self.ctx.settings['review_holds'] = {f'work/{PEER}': rule}
-            with (self.subTest(rule=rule, budget=budget), patch.object(self.ctx, 'dispatch_tool', side_effect=[
-                    json.dumps({'runtimes': {'claude': reading}}),
-                    json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch):
-                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
-            self.assertEqual(dispatch.call_args.args[1]['until'], until)
+            with self.subTest(rule=rule, budget=budget):
+                self.assertEqual(self.park({'claude': reading}), until)
 
     def test_schedule_failure_or_wrong_readback_never_mutates_pins_or_allows_handoff(self):
         for schedule in ('{"ok": false}', '{"ok": true, "status": "running"}',
@@ -732,13 +771,30 @@ class WorkerTest(unittest.TestCase):
         with patch.object(self.ctx, 'get_config', side_effect=OSError('settings unavailable')):
             self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
             self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'check plugin settings')
-            self.env['HERMES_PROFILE'] = 'unmapped'
-            self.assertIsNone(self.call(COMPLETE))
-        self.env['HERMES_PROFILE'] = 'operations'
         self.assertIsNone(self.call(REVIEW, reviewer=PEER))
         # Hermes can also return the default when settings disappear.
         self.ctx.settings.clear()
         self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+
+    def test_unreadable_settings_govern_a_custom_builder_from_the_first_read(self):
+        error, backend = self.config_outage()
+        self.env['HERMES_PROFILE'] = 'operations'
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET assignee = 'operations'")
+        self.enterContext(patch.dict('sys.modules', {'hermes_cli.profiles': SimpleNamespace(
+            current_profile_name=lambda: 'operations')}))
+        outage = patch.object(self.ctx, 'get_config', side_effect=error('config backend down'))
+        with backend, outage:
+            # The worker started during the outage, so it never read its own reviewer mapping.
+            cross_review.register(self.ctx)
+            self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'check plugin settings')
+        # Readable settings that do not map the profile leave it ungoverned.
+        self.assertIsNone(self.call(COMPLETE))
+        del self.env['HERMES_KANBAN_TASK']
+        self.assertIsNone(self.call(COMPLETE, task_id=TASK))
+        with backend, outage:
+            self.assertBlocked(self.call(COMPLETE, task_id=TASK), 'outside a Kanban worker')
 
     def test_lost_builtin_override_does_not_fall_back_to_default(self):
         for configured_at_start in (True, False):
