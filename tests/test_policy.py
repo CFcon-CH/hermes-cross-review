@@ -1,8 +1,10 @@
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, closing, contextmanager
@@ -336,18 +338,23 @@ class WorkerTest(unittest.TestCase):
         run('update-ref', 'refs/remotes/origin/feature', 'HEAD')
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
-    def test_hidden_changes_in_submodules_need_review(self):
-        run = self.git_workspace()
-        source, library = self.workspace.parent / 'library', self.workspace / 'library'
+    def add_submodule(self, run, checkout, name):
+        """Commit a new submodule to checkout, from a repository with lib.py that ignores *.log files."""
+        source = self.workspace.parent / f'{name}-source'
         source.mkdir()
         run('init', '-q', cwd=source)
         (source / 'lib.py').write_text('value = 1\n', encoding='utf-8')
         (source / '.gitignore').write_text('*.log\n', encoding='utf-8')
         run('add', '.', cwd=source)
-        run('commit', '-qm', 'library', cwd=source)
-        run('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source.as_posix(), 'library')
-        run('commit', '-qm', 'add library')
+        run('commit', '-qm', name, cwd=source)
+        run('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source.as_posix(), name, cwd=checkout)
+        run('commit', '-qm', f'add {name}', cwd=checkout)
         run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        return checkout / name
+
+    def test_hidden_changes_in_submodules_need_review(self):
+        run = self.git_workspace()
+        library = self.add_submodule(run, self.workspace, 'library')
         self.reclaim()
         self.assertIsNone(self.call(COMPLETE))
         # The superproject's status sees neither the submodule's index flags nor its ignored files.
@@ -366,6 +373,68 @@ class WorkerTest(unittest.TestCase):
         with self.assertLogs(cross_review.__name__, 'ERROR'):
             self.reclaim()
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_nested_submodules_and_their_state_at_the_claim_are_checked(self):
+        run = self.git_workspace()
+        library = self.add_submodule(run, self.workspace, 'library')
+        inner = self.add_submodule(run, library, 'inner')
+        run('commit', '-qam', 'nest inner')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.reclaim()
+        self.assertIsNone(self.call(COMPLETE))
+        self.assertIndexHiddenChangesNeedReview(run, inner, 'lib.py')
+        # A change in a submodule at the claim, removed during the card, needs review.
+        for checkout in (library, inner):
+            with self.subTest(dirty_at_claim=checkout.name):
+                (checkout / 'debug.log').touch()
+                self.reclaim()
+                self.assertBlocked(self.call(COMPLETE), 'Code cards')
+                (checkout / 'debug.log').unlink()
+                self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_checkout_whose_work_tree_is_elsewhere_needs_review(self):
+        run = self.git_workspace()
+        self.claim()
+        elsewhere = self.workspace.parent / 'elsewhere'
+        elsewhere.mkdir()
+        shutil.copy2(self.workspace / 'tracked.py', elsewhere)
+        run('config', 'core.worktree', elsewhere.as_posix())
+        # Git would inspect the clean copy and miss this file in the board's workspace.
+        (self.workspace / 'new.py').touch()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        with self.assertLogs(cross_review.__name__, 'ERROR'):
+            self.reclaim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_configured_filters_never_run_and_need_review(self):
+        run = self.git_workspace()
+        library = self.add_submodule(run, self.workspace, 'library')
+        root = self.workspace.parent
+        script, marker, attributes = root / 'marker_filter.py', root / 'filter-ran', root / 'attributes'
+        script.write_text('import pathlib, shutil, sys\npathlib.Path(sys.argv[1]).touch()\n'
+                          'shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)\n', encoding='utf-8')
+        attributes.write_text('* filter=marker\n', encoding='utf-8')
+        command = shlex.join(Path(path).as_posix() for path in (sys.executable, script, marker))
+        for checkout, name in ((self.workspace, 'tracked.py'), (library, 'lib.py')):
+            for key in ('clean', 'smudge', 'process'):
+                with self.subTest(checkout=checkout.name, key=key):
+                    run('config', f'filter.marker.{key}', command, cwd=checkout)
+                    # A changed timestamp makes status compare the content through the clean filter.
+                    mtime = (checkout / name).stat().st_mtime_ns + 2_000_000_000
+                    os.utime(checkout / name, ns=(mtime, mtime))
+                    # A driver that no tracked file uses never runs.
+                    self.reclaim()
+                    self.assertIsNone(self.call(COMPLETE))
+                    run('config', 'core.attributesFile', attributes.as_posix(), cwd=checkout)
+                    # Neither the completion check nor the claim hook runs it once it applies.
+                    completion = self.call(COMPLETE)
+                    self.reclaim()
+                    self.assertFalse(marker.exists(), 'Git ran the filter')
+                    self.assertBlocked(completion, 'Code cards')
+                    self.assertBlocked(self.call(COMPLETE), 'Code cards')
+                    self.assertFalse(marker.exists(), 'Git ran the filter')
+                    run('config', '--unset', 'core.attributesFile', cwd=checkout)
+                    run('config', '--unset', f'filter.marker.{key}', cwd=checkout)
 
     def test_refs_moved_before_the_claim_do_not_need_review(self):
         run = self.git_workspace()
