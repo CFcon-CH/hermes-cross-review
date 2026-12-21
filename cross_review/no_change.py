@@ -14,18 +14,20 @@ PR = re.compile(
     r'|"(?:pr_url|published_pr|pull_request_url|merge_request_url)"\s*:\s*"[^\s"]',
     re.IGNORECASE,
 )
+# A configuration key that names a filter driver's command, which Git runs on file content.
+FILTER = re.compile(rb'filter\.(.+)\.(?:clean|smudge|process)', re.DOTALL)
 BASELINES = 'cross_review_baselines'
 PLAIN = 'plain'  # The state of an empty workspace outside Git.
 
 
-def _git(workspace, *args):
+def _git(workspace, *args, stdin=b''):
     # Keep the probe on the board's workspace, even when Git variables were
     # inherited. Status must not write the index or start a filesystem monitor.
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
     env.update(GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
     return subprocess.check_output(
         ('git', '--no-optional-locks', '-c', 'core.fsmonitor=false', *args),
-        cwd=workspace, env=env, stderr=subprocess.DEVNULL, timeout=3,
+        cwd=workspace, env=env, input=stdin, stderr=subprocess.DEVNULL, timeout=3,
     )
 
 
@@ -43,21 +45,22 @@ def _workspace(path):
 
 
 def _checkouts(workspace):
-    """Yield the checkout and, recursively, each submodule. Raise for a submodule that is not checked out."""
+    """Yield the checkout and, recursively, each submodule. Raise for a checkout whose work tree lies elsewhere."""
+    # core.worktree can point Git at another folder, and Git in a submodule
+    # folder that is not checked out would read the superproject instead.
+    top = Path(os.fsdecode(_git(workspace, 'rev-parse', '--show-toplevel').rstrip(b'\n'))).resolve()
+    if os.path.normcase(top) != os.path.normcase(workspace.resolve()):
+        raise ValueError(f'The work tree of {workspace} is {top}')
     yield workspace
     for entry in _git(workspace, 'ls-files', '--stage', '-z').split(b'\0'):
         if entry.startswith(b'160000 '):  # A gitlink.
-            submodule = workspace / os.fsdecode(entry.split(b'\t', 1)[1])
-            # Git in a folder without its own repository would read the superproject instead.
-            if not (submodule / '.git').exists():
-                raise ValueError(f'Submodule {submodule} is not checked out')
-            yield from _checkouts(submodule)
+            yield from _checkouts(workspace / os.fsdecode(entry.split(b'\t', 1)[1]))
 
 
-def _repository_state(workspace):
+def _repository_state(checkouts):
     # Per checkout: HEAD, every ref (branches, tags, remote-tracking refs, the
     # stash) and the object store, which still holds a dropped stash or a deleted branch.
-    return b'\0'.join(_git(checkout, *args) for checkout in _checkouts(workspace) for args in (
+    return b'\0'.join(_git(checkout, *args) for checkout in checkouts for args in (
         ('rev-parse', 'HEAD'), ('for-each-ref',), ('count-objects', '-v'))).decode()
 
 
@@ -66,9 +69,21 @@ def _status(workspace):
                 '--ignored=matching', '--ignore-submodules=none').splitlines()
 
 
-def _clean(workspace):
-    """Whether the checkout and its submodules have no staged, unstaged, untracked, ignored or index-hidden files."""
-    return all(_clean_checkout(checkout) for checkout in _checkouts(workspace))
+def _filtered(checkout):
+    """Whether a configured filter driver (such as Git LFS) applies to a tracked file, without running one."""
+    entries = _git(checkout, 'config', '--list', '-z').split(b'\0')
+    drivers = {match[1] for entry in entries if (match := FILTER.fullmatch(entry.split(b'\n', 1)[0]))}
+    # The output holds a path, the attribute and its value for each tracked path.
+    values = _git(checkout, 'check-attr', '--stdin', '-z', 'filter',
+                  stdin=_git(checkout, 'ls-files', '-z')).split(b'\0')[2::3]
+    return not drivers.isdisjoint(values)
+
+
+def _clean(checkouts):
+    """Whether the checkouts have no staged, unstaged, untracked, ignored or index-hidden files."""
+    # Status runs the clean filter of a tracked file whose timestamp changed, and the
+    # superproject's status runs it in submodules too: check every checkout before any status.
+    return not any(map(_filtered, checkouts)) and all(map(_clean_checkout, checkouts))
 
 
 def _clean_checkout(checkout):
@@ -82,7 +97,8 @@ def _clean_checkout(checkout):
 def _snapshot(workspace):
     """Return the workspace's kind and state, and whether it is clean enough to prove no change."""
     if (workspace / '.git').exists():
-        return _repository_state(workspace), _clean(workspace)
+        checkouts = list(_checkouts(workspace))
+        return _repository_state(checkouts), _clean(checkouts)
     # A plain workspace must be empty and not be a subdirectory of Git. Hermes
     # creates a missing workspace, empty, after the claim.
     empty = not workspace.exists() or next(workspace.iterdir(), None) is None
