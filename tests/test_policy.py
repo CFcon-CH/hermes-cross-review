@@ -264,11 +264,11 @@ class WorkerTest(unittest.TestCase):
         git = shutil.which('git', path=os.defpath + os.pathsep + os.environ.get('PATH', ''))
         self.assertIsNotNone(git)
 
-        def run(*args, env=None, cwd=self.workspace):
+        def run(*args, env=None, cwd=self.workspace, input=None):
             # Without line-ending conversion, as Git for Windows would apply, the checked-out bytes are the blobs.
             return subprocess.run((git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                                    '-c', 'core.autocrlf=false', *args),
-                                  cwd=cwd, check=True, capture_output=True, env=env).stdout
+                                  cwd=cwd, check=True, capture_output=True, env=env, input=input).stdout
 
         run('init', '-q')
         (self.workspace / 'tracked.py').write_text('value = 1\n', encoding='utf-8')
@@ -545,6 +545,108 @@ class WorkerTest(unittest.TestCase):
         for change in (retarget, replace_with_file, partial(tracked.chmod, 0o755)):
             with self.subTest(getattr(change, '__name__', 'chmod')):
                 self.assertWorktreeChangeNeedsReview(change, restore)
+
+    def test_intent_to_add_entry_needs_review_in_every_index_version(self):
+        run = self.git_workspace()
+        (self.workspace / 'empty').touch()
+        run('add', 'empty')
+        run('commit', '-qm', 'empty')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        def intend_to_add():
+            # ls-files shows HEAD's empty blob for the entry and the file holds it, but Git counts a change.
+            run('rm', '-q', '--cached', 'empty')
+            run('add', '--intent-to-add', 'empty')
+
+        # Git writes an index with an extended flag as version 3 at least; version 4 also compresses paths.
+        for version in ('2', '4'):
+            with self.subTest(index_version=version):
+                run('update-index', '--index-version', version)
+                self.assertWorktreeChangeNeedsReview(intend_to_add, partial(run, 'add', 'empty'))
+
+    def test_split_index_needs_review(self):
+        # Its index file does not hold the entries that ls-files lists, so it cannot show their flags.
+        run = self.git_workspace()
+        self.assertWorktreeChangeNeedsReview(partial(run, 'update-index', '--split-index'),
+                                             partial(run, 'update-index', '--no-split-index'))
+
+    def test_index_reader_matches_git_for_every_index_version_and_object_format(self):
+        run = self.git_workspace()
+        blob = self.workspace / 'tracked.py'
+        # Index-only paths: a long one, one that drops more than 127 bytes of it in version 4, and a conflict.
+        long_path = 'd' * 300 + '/' + 'f' * 4100
+        for object_format, version in product(('sha1', 'sha256'), ('2', '3', '4')):
+            with self.subTest(object_format=object_format, index_version=version):
+                repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                run('init', '-q', f'--object-format={object_format}', cwd=repo)
+                oid = run('hash-object', '-w', blob, cwd=repo).strip().decode()
+                for path in (long_path, 'e', 'g'):
+                    run('update-index', '--add', '--cacheinfo', f'100644,{oid},{path}', cwd=repo)
+                run('update-index', '--skip-worktree', 'g', cwd=repo)
+                run('rm', '-q', '--cached', 'e', cwd=repo)
+                for stage in (1, 2):
+                    run('update-index', '--add', '--index-info', cwd=repo,
+                        input=f'100755 {oid} {stage}\te\n'.encode())
+                run('update-index', '--index-version', version, cwd=repo)
+                listed = [(path, tuple(fields[1:])) for path, fields in (
+                    (entry.split(b'\t', 1)[1], entry.split(b'\t', 1)[0].split(b' '))
+                    for entry in run('ls-files', '--stage', '-v', '-z', cwd=repo).split(b'\0') if entry)]
+                entries = list(cross_review.no_change._index_entries(
+                    (repo / '.git' / 'index').read_bytes(), 32 if object_format == 'sha256' else 20))
+                self.assertEqual([(path, entry[:3]) for path, entry in entries], listed)
+                self.assertEqual([entry[3] for _path, entry in entries], [0, 0, 0, 0x4000])
+        for header in (b'DIRC\0\0\0\5\0\0\0\0', b'CRID\0\0\0\2\0\0\0\0'):
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                next(cross_review.no_change._index_entries(header, 20))
+
+    @unittest.skipIf(os.name == 'nt', 'Creating symbolic links needs a privilege on Windows')
+    def test_submodule_replaced_by_a_link_to_a_matching_checkout_needs_review(self):
+        run = self.git_workspace()
+        library = self.add_submodule(run, self.workspace, 'library')
+        root = self.workspace.parent
+        standalone, aside = root / 'standalone', root / 'library-aside'
+        # A clean checkout of the recorded commit, outside the superproject.
+        run('clone', '-q', (root / 'library-source').as_posix(), standalone.as_posix(), cwd=root)
+
+        def link():
+            library.rename(aside)
+            library.symlink_to(standalone, target_is_directory=True)
+
+        def restore():
+            library.unlink()
+            aside.rename(library)
+
+        self.assertWorktreeChangeNeedsReview(link, restore)
+
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0, 'Needs POSIX permissions that bind the user')
+    def test_untracked_directory_that_git_cannot_read_needs_review(self):
+        self.git_workspace()
+        locked = self.workspace / 'locked'
+
+        def lock():
+            locked.mkdir()
+            (locked / 'secret.py').touch()
+            locked.chmod(0)
+
+        def remove():
+            if locked.exists():
+                locked.chmod(0o700)
+                shutil.rmtree(locked)
+
+        self.addCleanup(remove)
+        # Git only warns that it cannot list the directory; its files may be the card's work.
+        self.assertWorktreeChangeNeedsReview(lock, remove)
+
+    def test_large_file_is_hashed_in_chunks_like_git(self):
+        run = self.git_workspace()
+        large = self.workspace / 'large.bin'
+        content = bytes(range(256)) * 16384
+        large.write_bytes(content)
+        run('add', 'large.bin')
+        run('commit', '-qm', 'large')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.assertWorktreeChangeNeedsReview(partial(large.write_bytes, content[:-1] + b'\0'),
+                                             partial(large.write_bytes, content))
 
     def test_refs_moved_before_the_claim_do_not_need_review(self):
         run = self.git_workspace()

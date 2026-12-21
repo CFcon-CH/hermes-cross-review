@@ -116,7 +116,8 @@ def run_probe(home):
         checkout.mkdir()
 
         def git(*args):
-            subprocess.run(('git', '-c', 'user.name=Probe', '-c', 'user.email=probe@example.invalid', *args),
+            subprocess.run(('git', '-c', 'user.name=Probe', '-c', 'user.email=probe@example.invalid',
+                            '-c', 'core.autocrlf=false', *args),
                            cwd=checkout, check=True, capture_output=True)
 
         git('init', '-q')

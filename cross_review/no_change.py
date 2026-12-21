@@ -6,7 +6,9 @@ import os
 import re
 import sqlite3
 import stat
+import struct
 import subprocess
+from functools import partial
 from pathlib import Path
 
 from .failures import contained
@@ -20,7 +22,7 @@ BASELINES = 'cross_review_baselines'
 PLAIN = 'plain'  # The state of an empty workspace outside Git.
 
 
-def _git(workspace, *args):
+def _git(workspace, *args, stderr=subprocess.DEVNULL):
     # Keep the probe on the board's workspace, even when Git variables were
     # inherited. Only commands that read refs, objects and the index run here:
     # none of them runs a clean, smudge or process filter, writes the index or
@@ -29,7 +31,7 @@ def _git(workspace, *args):
     env.update(GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
     return subprocess.check_output(
         ('git', '--no-optional-locks', '-c', 'core.fsmonitor=false', *args),
-        cwd=workspace, env=env, stderr=subprocess.DEVNULL, timeout=3,
+        cwd=workspace, env=env, stderr=stderr, timeout=3,
     )
 
 
@@ -57,16 +59,68 @@ def _worktree_entry(path, mode, algorithm):
     try:
         info = os.lstat(path)
         if stat.S_ISLNK(info.st_mode):
-            mode, data = b'120000', os.fsencode(os.readlink(path))
+            mode, target = b'120000', os.fsencode(os.readlink(path))
+            digest = hashlib.new(algorithm, b'blob %d\0' % len(target) + target)
         elif stat.S_ISREG(info.st_mode):
             # Git for Windows records neither executable bits nor, by default, symbolic links: keep the index's mode.
             mode = mode if os.name == 'nt' else b'100755' if info.st_mode & stat.S_IXUSR else b'100644'
-            data = path.read_bytes()
+            # Hash in chunks. A file that changes size after lstat cannot match any blob of this header.
+            with path.open('rb') as file:
+                digest = hashlib.file_digest(file, partial(hashlib.new, algorithm, b'blob %d\0' % info.st_size))
         else:  # A directory, FIFO or device is not the indexed file, and reading a FIFO could block.
             return None
     except OSError:  # Deleted or unreadable: not the indexed content.
         return None
-    return mode, hashlib.new(algorithm, b'blob %d\0' % len(data) + data).hexdigest().encode()
+    return mode, digest.hexdigest().encode()
+
+
+def _varint(data, offset):
+    """Decode the offset varint of an index version 4 entry; return it and the offset after it."""
+    byte = data[offset]
+    value = byte & 0x7F
+    while byte & 0x80:
+        offset += 1
+        byte = data[offset]
+        value = ((value + 1) << 7) | (byte & 0x7F)
+    return value, offset + 1
+
+
+def _index_entries(data, hash_size):
+    """Read a Git index file (versions 2 to 4) without Git.
+
+    Yield each entry's path and its mode, object ID, stage and extended flags,
+    which hold the intent-to-add bit that ls-files does not show.
+    """
+    signature, version, count = struct.unpack_from('>4sLL', data)
+    if signature != b'DIRC' or version not in (2, 3, 4):
+        raise ValueError(f'Unsupported Git index version {version}')
+    offset, path = 12, b''
+    for _ in range(count):
+        # 40 bytes of times, device, inode, mode, owner and size, the object ID and 16 bits of flags.
+        mode, = struct.unpack_from('>L', data, offset + 24)
+        oid = data[offset + 40:offset + 40 + hash_size].hex().encode()
+        flags, = struct.unpack_from('>H', data, offset + 40 + hash_size)
+        start, extended = offset + 42 + hash_size, 0
+        if flags & 0x4000:
+            extended, = struct.unpack_from('>H', data, start)
+            start += 2
+        if version == 4:  # The path drops a number of bytes from the end of the previous path and adds a suffix.
+            strip, start = _varint(data, start)
+            end = data.index(b'\0', start)
+            path = path[:len(path) - strip] + data[start:end]
+            offset = end + 1
+        else:  # One to eight NUL bytes end the path and pad the entry to a multiple of eight bytes.
+            end = data.index(b'\0', start)
+            path = data[start:end]
+            offset += (end - offset + 8) & ~7
+        yield path, (b'%06o' % mode, oid, b'%d' % (flags >> 12 & 3), extended)
+
+
+def _real_directory(path):
+    """Whether path is a directory itself, not a symbolic link, junction or other reparse point to one."""
+    info = os.lstat(path)
+    reparse_point = getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISDIR(info.st_mode) and not reparse_point
 
 
 def _checkout(checkout):
@@ -77,30 +131,43 @@ def _checkout(checkout):
     checkout and its submodules are clean, and HEAD's commit and symbolic name.
     Raise for a checkout whose work tree lies elsewhere.
     """
-    top, algorithm, head, branch = _git(checkout, 'rev-parse', '--show-toplevel', '--show-object-format',
-                                        'HEAD', '--symbolic-full-name', 'HEAD').splitlines()
+    top, algorithm, head, branch, index_file = _git(
+        checkout, 'rev-parse', '--show-toplevel', '--show-object-format', 'HEAD', '--symbolic-full-name', 'HEAD',
+        '--git-path', 'index').splitlines()
     # core.worktree can point Git at another folder, and Git in a submodule
     # folder that is not checked out would read the superproject instead.
     top = Path(os.fsdecode(top)).resolve()
     if os.path.normcase(top) != os.path.normcase(checkout.resolve()):
         raise ValueError(f'The work tree of {checkout} is {top}')
     state = [head, branch, _git(checkout, 'for-each-ref'), _git(checkout, 'count-objects', '-v')]
+    algorithm = algorithm.decode()
     # The tag is lowercase for assume-unchanged and S for skip-worktree entries; a stage other than 0 is a conflict.
     index = _entries(_git(checkout, 'ls-files', '--stage', '-v', '-z'))
     tree = _entries(_git(checkout, 'ls-tree', '-r', '-z', '--full-tree', head.decode()))
-    # Nothing staged, and no untracked or ignored file.
-    clean = ({path: (mode, oid) for path, (_tag, mode, oid, _stage) in index.items()}
+    # The index file must hold exactly the listed entries (a split or sparse index does not), none with an
+    # extended flag such as intent-to-add, which Git counts as a change though ls-files shows the indexed blob.
+    entries = dict(_index_entries((checkout / os.fsdecode(index_file)).read_bytes(),
+                                  hashlib.new(algorithm).digest_size))
+    # Nothing staged, and no untracked or ignored file. Git warns about a directory it cannot read: that is no
+    # evidence, so the warning counts like an untracked file.
+    clean = ({path: (mode, oid, stage) for path, (_tag, mode, oid, stage) in index.items()}
+             == {path: entry[:3] for path, entry in entries.items()}
+             and not any(entry[3] for entry in entries.values())
+             and {path: (mode, oid) for path, (_tag, mode, oid, _stage) in index.items()}
              == {path: (mode, oid) for path, (mode, _kind, oid) in tree.items()}
-             and not _git(checkout, 'ls-files', '--others', '-z'))
+             and not _git(checkout, 'ls-files', '--others', '-z', stderr=subprocess.STDOUT))
     for path, (tag, mode, oid, stage) in index.items():
         clean = clean and tag == b'H' and stage == b'0'
-        if mode == b'160000':  # A gitlink: the submodule must be clean at the recorded commit.
+        if mode != b'160000':
+            # Hash the raw content: a file that would need a filter to match its index entry is a change.
+            clean = clean and _worktree_entry(checkout / os.fsdecode(path), mode, algorithm) == (mode, oid)
+        elif _real_directory(checkout / os.fsdecode(path)):
+            # A gitlink: the submodule must be clean at the recorded commit.
             substate, subclean, subhead, _branch = _checkout(checkout / os.fsdecode(path))
             state.append(substate)
             clean = clean and subclean and subhead == oid
-        else:
-            # Hash the raw content: a file that would need a filter to match its index entry is a change.
-            clean = clean and _worktree_entry(checkout / os.fsdecode(path), mode, algorithm.decode()) == (mode, oid)
+        else:  # A link to another checkout is not the submodule, even if that checkout matches.
+            clean = False
     return b'\0'.join(state), clean, head, branch
 
 
