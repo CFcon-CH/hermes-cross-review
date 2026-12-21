@@ -1,5 +1,5 @@
 name: hermes-cross-review
-version: 1.0.1
+version: 1.1.0
 manifest_version: 2
 requires_hermes: ">=1.0.4"
 description: Require a named peer to review Kanban code work on the same card, with optional board-local second opinions for blocked builders.
@@ -19,6 +19,10 @@ config_schema:
     type: list
     default: []
     description: Operator-approved non-code exceptions as exact board/task-id strings.
+  review_holds:
+    type: dict
+    default: {}
+    description: Operator review holds mapping exact board/reviewer IDs to quoted ISO 8601 budget resets with offsets.
   second_opinion_builders:
     type: list
     default: [claude-engineering, codex-engineering-qa, basalt-local, basalt-qwen4, omlx-local]

@@ -1,5 +1,8 @@
+import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -33,6 +36,8 @@ class Context:
         pass
 
     def dispatch_tool(self, name, args):
+        if name == 'budget_status':
+            return '{}'
         assert name == "kanban_comment"
         self.comments.append(args)
         return self.reply
@@ -42,7 +47,11 @@ class WorkerTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = root / "board #1.sqlite"
+        self.workspace = root / 'workspace'
+        self.workspace.mkdir()
+        process_env = {key: os.environ[key] for key in ('PATH', 'PATHEXT', 'SYSTEMROOT') if key in os.environ}
         self.env = self.enterContext(patch.dict(os.environ, {
+            **process_env,
             "HERMES_KANBAN_TASK": TASK,
             "HERMES_KANBAN_BOARD": "work",
             "HERMES_KANBAN_DB": str(self.db),
@@ -58,6 +67,11 @@ class WorkerTest(unittest.TestCase):
             conn.execute("INSERT INTO tasks VALUES (?, ?, 'running', 12, 'fixture:1', NULL, NULL)", (TASK, BUILDER))
             conn.execute("INSERT INTO task_events VALUES (NULL, ?, 12, 'claimed', ?)",
                          (TASK, '{}'))
+            for column in ('workspace_kind', 'workspace_path', 'branch_name', 'project_id',
+                           'completion_contract', 'title', 'body', 'result'):
+                conn.execute(f'ALTER TABLE tasks ADD COLUMN {column} TEXT')
+            conn.executescript('CREATE TABLE task_comments (task_id, body); '
+                               'CREATE TABLE task_runs (task_id, summary, metadata);')
         self.connect = Mock(side_effect=sqlite3.connect)
         self.get_task = Mock(side_effect=self.read_card)
         self.clear_override = Mock(side_effect=self.set_model_override)
@@ -99,13 +113,94 @@ class WorkerTest(unittest.TestCase):
     def test_builder_must_handoff_instead_of_completing(self):
         self.assertBlocked(self.call(COMPLETE), f"Code cards end with kanban_request_review(reviewer={PEER})")
 
+    def mark_local_workspace(self, kind='scratch'):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET workspace_kind = ?, workspace_path = ?, completion_contract = 'local-only'",
+                         (kind, str(self.workspace)))
+
+    def test_empty_local_scratch_can_complete_with_audit(self):
+        self.mark_local_workspace()
+        self.assertIsNone(self.call(COMPLETE, summary='No change'))
+        self.assertIn('no-change', self.ctx.comments[0]['body'])
+
+    def test_local_scratch_with_git_or_code_signal_still_needs_review(self):
+        self.mark_local_workspace()
+        for column, value in (
+            ('branch_name', 'topic'), ('project_id', 'code'), ('completion_contract', 'OWNER/REPO'),
+            ('workspace_kind', 'worktree'), ('body', 'See https://forge.example/o/r/pull/42'),
+        ):
+            with self.subTest(column=column), closing(sqlite3.connect(self.db)) as conn:
+                old, = conn.execute(f'SELECT {column} FROM tasks').fetchone()
+                with conn:
+                    conn.execute(f'UPDATE tasks SET {column} = ?', (value,))
+                self.assertBlocked(self.call(COMPLETE), 'Code cards')
+                with conn:
+                    conn.execute(f'UPDATE tasks SET {column} = ?', (old,))
+        self.assertBlocked(self.call(COMPLETE, metadata={'nested': [{'published_pr': 'provider-specific'}]}),
+                           'Code cards')
+        (self.workspace / 'new.py').touch()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        self.assertEqual(self.ctx.comments, [])
+
+    def test_history_pr_cannot_be_hidden_by_clean_workspace_or_summary(self):
+        self.mark_local_workspace()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('INSERT INTO task_runs VALUES (?, ?, ?)', (TASK, 'previous attempt', '{}'))
+            conn.execute('INSERT INTO task_comments VALUES (?, ?)', ('unrelated', 'https://git/a/b/pull/1'))
+        self.assertIsNone(self.call(COMPLETE))
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('INSERT INTO task_comments VALUES (?, ?)', (TASK, 'https://git/a/b/-/merge_requests/5'))
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_no_change_audit_failure_and_missing_workspace_fail_closed(self):
+        self.mark_local_workspace()
+        self.ctx.reply = '{"ok": false}'
+        self.assertBlocked(self.call(COMPLETE), 'record the non-code exception')
+        self.workspace.rmdir()
+        self.assertBlocked(self.call(COMPLETE), 'could not evaluate')
+
+    def test_empty_subdirectory_inside_repository_is_not_a_no_change_workspace(self):
+        self.mark_local_workspace()
+        (self.workspace.parent / '.git').mkdir()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_clean_detached_published_revision_can_complete(self):
+        self.mark_local_workspace('dir')
+        git = shutil.which('git', path=os.defpath + os.pathsep + os.environ.get('PATH', ''))
+        self.assertIsNotNone(git)
+
+        def run(*args):
+            subprocess.run((git, *args), cwd=self.workspace, check=True, capture_output=True)
+
+        run('init', '-q')
+        (self.workspace / 'tracked.py').write_text('value = 1\n', encoding='utf-8')
+        run('add', '.')
+        run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        with patch.dict(self.env, {'PATH': str(Path(git).parent)}):
+            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+            run('checkout', '--detach', 'HEAD')
+            self.assertIsNone(self.call(COMPLETE))
+            with patch.dict(self.env, {'GIT_DIR': str(self.workspace / 'not-the-board-repo')}):
+                self.assertIsNone(self.call(COMPLETE))
+            (self.workspace / 'new.py').touch()
+            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+            (self.workspace / 'new.py').unlink()
+            (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
+            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+            run('add', '.')
+            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+            run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'local')
+            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
     def test_authorized_handoff_clears_pins_before_commenting(self):
         dispatch = self.ctx.dispatch_tool
 
         def record(name, args):
-            with closing(sqlite3.connect(self.db)) as conn:
-                self.assertEqual(vars(self.read_card(conn, TASK)),
-                                 {'model_override': None, 'provider_override': None})
+            if name == 'kanban_comment':
+                with closing(sqlite3.connect(self.db)) as conn:
+                    self.assertEqual(vars(self.read_card(conn, TASK)),
+                                     {'model_override': None, 'provider_override': None})
             return dispatch(name, args)
 
         for model, provider, label in (
@@ -117,12 +212,87 @@ class WorkerTest(unittest.TestCase):
                 self.pin(model, provider)
                 with patch.object(self.ctx, 'dispatch_tool', side_effect=record) as audit:
                     self.assertIsNone(self.call(REVIEW, reviewer=PEER))
-                audit.assert_called_once()
+                self.assertEqual([call.args[0] for call in audit.call_args_list], ['budget_status', 'kanban_comment'])
                 comment = self.ctx.comments[-1]
                 self.assertEqual((comment['board'], comment['task_id']), ('work', TASK))
                 self.assertIn(label, comment['body'])
                 with self.assertRaises(sqlite3.ProgrammingError):
                     self.get_task.call_args.args[0].execute('SELECT 1')
+
+    def review_budget(self, state, reset='2090-01-01T12:00:00+00:00'):
+        return patch.object(self.ctx, 'dispatch_tool', side_effect=[json.dumps({'runtimes': {
+            'codex': {'state': 'exhausted', 'profiles': {BUILDER: 'exhausted'}},
+            'claude': {'state': state, 'profiles': {PEER: state}, 'stale': False,
+                       'windows': [{'state': state, 'reset_at': reset}]},
+        }}), '{"ok": true, "status": "scheduled", "task_id": "t_fixture"}'])
+
+    def test_limited_reviewer_is_scheduled_at_its_reset_without_clearing_pins(self):
+        self.pin('builder-model', 'fixture-provider')
+        for state in ('critical', 'exhausted'):
+            with self.subTest(state=state), self.review_budget(state) as dispatch:
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+                status, schedule = dispatch.call_args_list
+                self.assertEqual(status.args, ('budget_status', {}))
+                self.assertEqual(schedule.args[0], 'kanban_schedule')
+                self.assertEqual({k: schedule.args[1][k] for k in ('board', 'task_id', 'until')},
+                                 {'board': 'work', 'task_id': TASK, 'until': '2090-01-01T12:00:00+00:00'})
+        self.clear_override.assert_not_called()
+
+    def test_operator_hold_parks_only_the_scoped_review_route(self):
+        reset = '2090-02-01T13:30:00+01:00'
+        self.ctx.settings['review_holds'] = {f'other/{PEER}': reset}
+        with self.review_budget('ok') as dispatch:
+            self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+            dispatch.assert_called_once_with('budget_status', {})
+        self.ctx.settings['review_holds'][f'work/{PEER}'] = reset
+        with self.review_budget('ok') as dispatch:
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+        self.assertEqual(dispatch.call_args.args[1]['until'], '2090-02-01T12:30:00+00:00')
+
+    def test_bad_review_hold_never_authorizes_handoff(self):
+        for value in (False, {f'work/{PEER}': '2090-01-01T12:00:00'}):
+            with self.subTest(value=value):
+                self.ctx.settings['review_holds'] = value
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'check plugin settings')
+
+    def test_expired_rule_and_unavailable_budget_keep_normal_review_path(self):
+        self.ctx.settings['review_holds'] = {f'work/{PEER}': '2000-01-01T00:00:00Z'}
+        with patch.object(self.ctx, 'dispatch_tool', side_effect=LookupError('budget tool unavailable')) as dispatch:
+            self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+            dispatch.assert_called_once_with('budget_status', {})
+
+    def test_known_limit_without_future_reset_does_not_park_or_handoff(self):
+        for stale, reset in ((False, None), (False, '2000-01-01T00:00:00Z'), (True, '2090-01-01T00:00:00Z')):
+            reading = {'state': 'critical', 'profiles': {PEER: 'critical'}, 'stale': stale,
+                       'windows': [{'state': 'critical', 'reset_at': reset}]}
+            with (self.subTest(stale=stale, reset=reset), patch.object(
+                    self.ctx, 'dispatch_tool', return_value=json.dumps({'runtimes': {'claude': reading}})) as dispatch):
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'no future budget reset')
+                dispatch.assert_called_once_with('budget_status', {})
+        self.connect.assert_not_called()
+
+    def test_latest_limiting_window_sets_reset_and_ignores_healthy_window(self):
+        reading = {'state': 'exhausted', 'profiles': {PEER: 'exhausted'}, 'windows': [
+            {'state': 'critical', 'reset_at': '2090-01-01T00:00:00Z'},
+            {'state': 'ok', 'reset_at': '2090-02-01T00:00:00Z'},
+            {'state': 'exhausted', 'reset_at': '2090-01-02T00:00:00Z'},
+        ]}
+        self.ctx.settings['review_holds'] = {f'work/{PEER}': '2090-01-01T12:00:00Z'}
+        with patch.object(self.ctx, 'dispatch_tool', side_effect=[json.dumps({'runtimes': {'claude': reading}}),
+                          json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch:
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+        self.assertEqual(dispatch.call_args.args[1]['until'], '2090-01-02T00:00:00+00:00')
+
+    def test_schedule_failure_or_wrong_readback_never_mutates_pins_or_allows_handoff(self):
+        for schedule in ('{"ok": false}', '{"ok": true, "status": "running"}',
+                         '{"ok": true, "status": "scheduled", "task_id": "other"}', OSError('dispatch failed')):
+            with (self.subTest(schedule=schedule), patch.object(
+                    self.ctx, 'dispatch_tool', side_effect=['{}', schedule]) as dispatch):
+                self.ctx.settings['review_holds'] = {f'work/{PEER}': '2090-02-01T00:00:00Z'}
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'did not confirm parking')
+                self.assertEqual([call.args[0] for call in dispatch.call_args_list],
+                                 ['budget_status', 'kanban_schedule'])
+        self.connect.assert_not_called()
 
     def test_unpinned_handoff_does_not_write_an_override_or_comment(self):
         self.assertIsNone(self.call(REVIEW, reviewer=PEER))

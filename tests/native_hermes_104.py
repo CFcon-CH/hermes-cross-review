@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -27,7 +28,7 @@ def main():
         if key not in {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LANG'}:
             del os.environ[key]
     repo = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory(prefix='native-probe-', dir=repo) as path:
+    with tempfile.TemporaryDirectory(prefix='native-probe-', dir=repo.parent) as path:
         home = Path(path) / '.hermes'
         os.environ.update(HOME=path, USERPROFILE=path, HERMES_HOME=str(home), HERMES_KANBAN_BOARD='engineering')
         plugin = home / 'plugins' / 'hermes-cross-review'
@@ -95,6 +96,45 @@ def run_probe(home):
             os.environ['HERMES_PROFILE'] = 'default'
             assert veto(name, args | {'task_id': guarded}) is None
             print(f'{name}: native explicit call -> {target_status}; executor vetoes builder and reviewer-only profile')
+
+        # Real worker executor, board and transition handlers; no model/account
+        # calls. Register only the cache-only budget tool's response as a fixture.
+        local = home.parent / 'empty-workspace'
+        local.mkdir()
+        reviewed = kb.create_task(conn, title='Read-only analysis', assignee=builder,
+                                  workspace_kind='dir', workspace_path=str(local), completion_contract='local-only')
+        claim = kb.claim_task(conn, reviewed, claimer='no-change-probe')
+        with patch.dict(os.environ, worker_pins(claim, builder)):
+            assert veto('kanban_complete', {'summary': 'No changes'}) is None
+            assert any('no-change' in comment.body for comment in kb.list_comments(conn, reviewed))
+            outcome = json.loads(tools._handle_complete({'summary': 'No changes'}))
+            assert outcome['ok'] and status(reviewed) == 'done', outcome
+
+        reset = '2090-01-01T12:00:00+00:00'
+        deadline = int(datetime.fromisoformat(reset).timestamp())
+        reviewer = 'probe-reviewer'
+        registry.register('budget_status', 'budget-guard', {'name': 'budget_status', 'parameters': {}},
+                          lambda _args, **_kw: json.dumps({'runtimes': {'claude': {
+                              'state': 'critical', 'stale': False, 'profiles': {reviewer: 'critical'},
+                              'windows': [{'state': 'critical', 'reset_at': reset}],
+                          }}}))
+        code = kb.create_task(conn, title='Code with held review', assignee='probe-builder',
+                              completion_contract='CFcon-CH/probe')
+        claim = kb.claim_task(conn, code, claimer='schedule-probe')
+        with patch.dict(os.environ, worker_pins(claim, 'probe-builder')):
+            assert 'Code cards' in veto('kanban_complete', {'summary': 'Unreviewed code'})
+            assert 'scheduled until' in veto('kanban_request_review', {'reviewer': reviewer, 'summary': 'Code ready'})
+        parked = kb.get_task(conn, code)
+        assert parked.status == 'scheduled' and parked.scheduled_until == deadline
+        assert parked.assignee == 'probe-builder'
+        assert kb.latest_run(conn, code).outcome == 'scheduled'
+        assert not conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'blocked'", (code,)).fetchone()
+        with kb.write_txn(conn):
+            assert kb.wake_due_scheduled(conn, deadline - 1) == 0
+            assert status(code) == 'scheduled'
+            assert kb.wake_due_scheduled(conn, deadline) == 1
+        assert status(code) == 'ready'
+        print('Native A2: audited no-change -> done; unreviewed code vetoed; held peer -> scheduled with exact reset -> ready')
 
         for claim_first in (False, True):
             operator_source = kb.create_task(conn, title='Operator block', assignee=builder)

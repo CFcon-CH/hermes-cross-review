@@ -4,12 +4,13 @@ import json
 import logging
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
+from datetime import UTC, datetime
 from pathlib import Path
 
-from . import second_opinion
+from . import no_change, review_route, second_opinion
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 LOG = logging.getLogger(__name__)
 
 DEFAULT_REVIEWERS = {
@@ -35,13 +36,11 @@ def _active_profile():
     return profile
 
 
-def _review_run(task, profile):
+def _claim(conn, task, profile):
     # The worker owns a running card in both lanes. Read the exact claim in one
     # snapshot, rather than inferring its lane from kanban_show's last 50 events.
-    uri = Path(os.environ["HERMES_KANBAN_DB"]).resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as conn:
-        row = conn.execute("""
-            SELECT event.payload
+    row = conn.execute("""
+            SELECT task.*, event.payload AS claim_payload
             FROM tasks AS task JOIN task_events AS event
               ON event.task_id = task.id AND event.run_id = task.current_run_id
             WHERE task.id = ? AND task.assignee = ? AND task.status = 'running'
@@ -51,7 +50,7 @@ def _review_run(task, profile):
               os.environ["HERMES_KANBAN_CLAIM_LOCK"])).fetchone()
     if row is None:
         raise ValueError("Current claim not found")
-    return json.loads(row[0]).get("source_status", "ready") == "review"
+    return row
 
 
 def _configured_reviewers(ctx):
@@ -116,7 +115,19 @@ def _wrong_scope(args, task, board):
     return args.get("task_id") not in (None, task) or args.get("board") not in (None, board)
 
 
-def _builder_decision(ctx, tool_name, args, task, reviewer):
+def _review_handoff(ctx, task, board, reviewer):
+    held, reset = review_route.deferral(ctx, board, reviewer, datetime.now(UTC))
+    if not held:
+        return _prepare_review_handoff(ctx, task, board)
+    if reset is None:
+        return _block("Cross-review route is held but no future budget reset is known; retry after refreshing budget status.")
+    if not review_route.park(ctx, board, task, reviewer, reset):
+        return _block("Cross-review route is held; kanban_schedule did not confirm parking. Check the card and retry.")
+    # Veto the original handoff after Hermes has ended this run as scheduled.
+    return _block(f"Cross-review: card scheduled until {reset.isoformat()} (review budget reset).")
+
+
+def _builder_decision(ctx, tool_name, args, task, reviewer, conn, card):
     board = os.environ["HERMES_KANBAN_BOARD"]
     if _wrong_scope(args, task, board):
         return _block("Cross-review can only authorize the current worker card and board.")
@@ -124,16 +135,19 @@ def _builder_decision(ctx, tool_name, args, task, reviewer):
     if tool_name == REQUEST_REVIEW:
         if args.get("reviewer") != reviewer:
             return _block(f"Request review with {handoff}.")
-        return _prepare_review_handoff(ctx, task, board)
+        return _review_handoff(ctx, task, board, reviewer)
     skip_cards = ctx.get_config("skip_cards", [])
     if not isinstance(skip_cards, list):
         return _block("Cross-review could not read skip_cards; ask the operator to check plugin settings.")
     if f"{board}/{task}" in skip_cards:
-        if _audit_comment(ctx, task, board,
-                          "Cross-review: operator-configured non-code exception authorizes an attempt at kanban_complete."):
-            return None
-        return _block("Cross-review could not record the non-code exception via kanban_comment.")
-    return _block(f"Code cards end with {handoff}")
+        evidence = "operator-configured non-code exception"
+    elif no_change.eligible(conn, card, args):
+        evidence = "verified local no-change evidence"
+    else:
+        return _block(f"Code cards end with {handoff}")
+    if _audit_comment(ctx, task, board, f"Cross-review: {evidence} authorizes an attempt at kanban_complete."):
+        return None
+    return _block("Cross-review could not record the non-code exception via kanban_comment.")
 
 
 def register(ctx):
@@ -181,8 +195,16 @@ def register(ctx):
         builder = profile in configured_builders or profile in DEFAULT_REVIEWERS
         if not builder and profile not in review_targets:
             return None
+        with ExitStack() as snapshot:
+            return decide(snapshot, tool_name, args, task, profile, builder, reviewers)
+
+    def decide(snapshot, tool_name, args, task, profile, builder, reviewers):
         try:
-            review_run = _review_run(task, profile)
+            uri = Path(os.environ["HERMES_KANBAN_DB"]).resolve().as_uri() + "?mode=ro"
+            conn = snapshot.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=1)))
+            conn.row_factory = sqlite3.Row
+            card = _claim(conn, task, profile)
+            review_run = json.loads(card['claim_payload']).get('source_status', 'ready') == 'review'
         except Exception:
             return _block("Cross-review could not verify the active Kanban claim; ask the operator to check worker state.")
         if review_run:
@@ -202,7 +224,7 @@ def register(ctx):
                           "(lowercase without surrounding whitespace) and a different reviewer; "
                           "ask the operator to check plugin settings.")
         try:
-            return _builder_decision(ctx, tool_name, args, task, reviewer)
+            return _builder_decision(ctx, tool_name, args, task, reviewer, conn, card)
         except Exception:
             return _block("Cross-review could not evaluate the exception or tool arguments; ask the operator to check plugin settings.")
 
