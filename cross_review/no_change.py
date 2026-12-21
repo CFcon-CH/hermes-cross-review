@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+from .failures import contained
+
 PR = re.compile(
     r'https?://[^\s<>"\']+/(?:pulls?|pull-requests|pullrequest|merge_requests)/\d+\b'
     r'|"(?:pr_url|published_pr|pull_request_url|merge_request_url)"\s*:\s*"[^\s"]',
@@ -32,6 +34,13 @@ def _local_card(card):
             and not (card['branch_name'] or card['project_id']) and bool(card['workspace_path']))
 
 
+def _workspace(path):
+    # Expand like Hermes' resolve_workspace, which also accepts only absolute
+    # paths; the claim hook runs before the dispatcher stores the expanded path.
+    workspace = Path(path).expanduser()
+    return workspace if workspace.is_absolute() else None
+
+
 def _repository_state(workspace):
     # HEAD, every ref (branches, tags, remote-tracking refs, the stash) and the
     # object store, which still holds a dropped stash or a deleted branch.
@@ -44,9 +53,12 @@ def record_baseline(conn, task_id, write_txn):
     card = conn.execute('SELECT * FROM tasks WHERE id = ?', (task_id,)).fetchone()
     runs, = conn.execute('SELECT COUNT(*) FROM task_runs WHERE task_id = ?', (task_id,)).fetchone()
     # A later run cannot vouch for work done before it.
-    if card is None or runs != 1 or not _local_card(card) or not (Path(card['workspace_path']) / '.git').exists():
+    if card is None or runs != 1 or not _local_card(card):
         return
-    workspace = Path(card['workspace_path']).resolve(strict=True)
+    workspace = _workspace(card['workspace_path'])
+    if workspace is None or not (workspace / '.git').exists():
+        return
+    workspace = workspace.resolve(strict=True)
     state = _repository_state(workspace)
     with write_txn(conn):
         conn.execute(f'CREATE TABLE IF NOT EXISTS {BASELINES} '
@@ -78,7 +90,10 @@ def _unchanged_checkout(conn, task_id, workspace):
 
 
 def _clean_workspace(conn, task_id, path):
-    workspace = Path(path).resolve(strict=True)
+    workspace = _workspace(path)
+    if workspace is None:
+        return False
+    workspace = workspace.resolve(strict=True)
     if not (workspace / '.git').exists():
         # A plain workspace must be empty and not be a subdirectory of Git.
         return next(workspace.iterdir(), None) is None and not any(
@@ -88,6 +103,14 @@ def _clean_workspace(conn, task_id, path):
 
 
 def eligible(conn, card, args):
+    """Return True only for proven no-change work. Unclear evidence means the card needs review."""
+    try:
+        return _eligible(conn, card, args)
+    except contained():
+        return False
+
+
+def _eligible(conn, card, args):
     if not _local_card(card):
         return False
     if PR.search(json.dumps([args, card['title'], card['body'], card['result']])):
