@@ -56,10 +56,10 @@ def _claim(conn, task, profile):
 
 
 def _configured_reviewers(ctx):
-    """Return the reviewer entries, or None for a malformed setting. Raise if the setting is unreadable."""
+    """Return the reviewer entries. Raise if the setting is unreadable or malformed."""
     reviewers = ctx.get_config("reviewers", {})
     if not isinstance(reviewers, dict):
-        return None
+        raise TypeError("reviewers must map builder to reviewer profile IDs")
     entries = {}
     for key, peer in reviewers.items():
         if not isinstance(key, str):
@@ -158,15 +158,14 @@ def register(ctx):
     review_targets = set(DEFAULT_REVIEWERS.values())
 
     def read_reviewers():
-        """Return the reviewer entries (None if unusable) and whether the setting was readable."""
+        """Return the reviewer entries (None if unusable) and whether the setting was usable."""
         try:
             reviewers = _configured_reviewers(ctx)
         except contained():
-            # Unreadable settings cannot show that a profile is ungoverned.
+            # Unreadable or malformed settings cannot show that a profile is ungoverned.
             return None, False
-        entries = reviewers or {}
-        configured_builders.update(entries)
-        review_targets.update(peer for peer in entries.values() if isinstance(peer, str) and peer)
+        configured_builders.update(reviewers)
+        review_targets.update(peer for peer in reviewers.values() if isinstance(peer, str) and peer)
         return reviewers, True
 
     read_reviewers()
@@ -196,7 +195,7 @@ def register(ctx):
             return _block("Cross-review can only authorize the current second-opinion card and board.")
         profile = os.environ.get("HERMES_PROFILE", "")
         reviewers, readable = read_reviewers()
-        # Fail closed: an unreadable setting may map this profile as a builder.
+        # Fail closed: an unreadable or malformed setting may map this profile as a builder.
         builder = not readable or profile in configured_builders or profile in DEFAULT_REVIEWERS
         if not builder and profile not in review_targets:
             return None
@@ -242,7 +241,7 @@ def register(ctx):
             from hermes_cli.kanban_db_connect import connect_closing, write_txn
 
             with connect_closing(board=board) as conn:
-                no_change.record_baseline(conn, task_id, write_txn)
+                no_change.record_baseline(conn, task_id, board, write_txn)
         except contained():
             LOG.exception("Cannot record the no-change baseline for %s/%s", board, task_id)
 
