@@ -1,8 +1,10 @@
+import hashlib
 import json
 import os
 import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -498,7 +500,9 @@ class WorkerTest(unittest.TestCase):
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
         self.reclaim()
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        # The claim was not clean: undoing the change before completion cannot prove that the card made none.
         undo()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
         self.reclaim()
         self.assertIsNone(self.call(COMPLETE))
 
@@ -546,6 +550,34 @@ class WorkerTest(unittest.TestCase):
             with self.subTest(getattr(change, '__name__', 'chmod')):
                 self.assertWorktreeChangeNeedsReview(change, restore)
 
+    def test_tracked_symbolic_link_needs_review_with_git_for_windows_semantics(self):
+        run = self.git_workspace()
+        oid = run('hash-object', '-w', '--stdin', input=b'tracked.py').strip().decode()
+        run('update-index', '--add', '--cacheinfo', f'120000,{oid},link')
+        run('commit', '-qm', 'link')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        link = self.workspace / 'link'
+
+        def complete(windows):
+            with patch.object(cross_review.no_change, '_windows', return_value=windows):
+                self.reclaim()
+                return self.call(COMPLETE)
+
+        # A file holding the target: Git for Windows' placeholder without core.symlinks, but with it a change
+        # of type that keeps the indexed blob. Either way the plugin cannot tell, so the card needs review.
+        link.write_bytes(b'tracked.py')
+        for windows in (True, False):
+            with self.subTest(placeholder=True, windows=windows):
+                self.assertBlocked(complete(windows), 'Code cards')
+        link.unlink()
+        try:
+            link.symlink_to('tracked.py')
+        except OSError:  # Windows without the privilege to create symbolic links
+            self.skipTest('Creating symbolic links needs a privilege on Windows')
+        # On Windows even an unchanged symbolic link needs review; elsewhere it matches its index entry.
+        self.assertBlocked(complete(True), 'Code cards')
+        self.assertIsNone(complete(False))
+
     def test_intent_to_add_entry_needs_review_in_every_index_version(self):
         run = self.git_workspace()
         (self.workspace / 'empty').touch()
@@ -567,21 +599,30 @@ class WorkerTest(unittest.TestCase):
     def test_split_index_needs_review(self):
         # Its index file does not hold the entries that ls-files lists, so it cannot show their flags.
         run = self.git_workspace()
-        self.assertWorktreeChangeNeedsReview(partial(run, 'update-index', '--split-index'),
-                                             partial(run, 'update-index', '--no-split-index'))
+        split, unsplit = partial(run, 'update-index', '--split-index'), partial(run, 'update-index', '--no-split-index')
+        self.assertWorktreeChangeNeedsReview(split, unsplit)
+        # Its link extension decides, even where neither the index nor HEAD lists an entry.
+        run('rm', '-q', 'tracked.py')
+        run('commit', '-qm', 'empty')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.assertWorktreeChangeNeedsReview(split, unsplit)
+
+    def index_repository(self, run, object_format, paths):
+        """A repository whose index alone lists paths, each with tracked.py's blob, and that blob's ID."""
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run('init', '-q', f'--object-format={object_format}', cwd=repo)
+        oid = run('hash-object', '-w', self.workspace / 'tracked.py', cwd=repo).strip().decode()
+        for path in paths:
+            run('update-index', '--add', '--cacheinfo', f'100644,{oid},{path}', cwd=repo)
+        return repo, oid
 
     def test_index_reader_matches_git_for_every_index_version_and_object_format(self):
         run = self.git_workspace()
-        blob = self.workspace / 'tracked.py'
         # Index-only paths: a long one, one that drops more than 127 bytes of it in version 4, and a conflict.
         long_path = 'd' * 300 + '/' + 'f' * 4100
         for object_format, version in product(('sha1', 'sha256'), ('2', '3', '4')):
             with self.subTest(object_format=object_format, index_version=version):
-                repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
-                run('init', '-q', f'--object-format={object_format}', cwd=repo)
-                oid = run('hash-object', '-w', blob, cwd=repo).strip().decode()
-                for path in (long_path, 'e', 'g'):
-                    run('update-index', '--add', '--cacheinfo', f'100644,{oid},{path}', cwd=repo)
+                repo, oid = self.index_repository(run, object_format, (long_path, 'e', 'g'))
                 run('update-index', '--skip-worktree', 'g', cwd=repo)
                 run('rm', '-q', '--cached', 'e', cwd=repo)
                 for stage in (1, 2):
@@ -591,13 +632,46 @@ class WorkerTest(unittest.TestCase):
                 listed = [(path, tuple(fields[1:])) for path, fields in (
                     (entry.split(b'\t', 1)[1], entry.split(b'\t', 1)[0].split(b' '))
                     for entry in run('ls-files', '--stage', '-v', '-z', cwd=repo).split(b'\0') if entry)]
-                entries = list(cross_review.no_change._index_entries(
-                    (repo / '.git' / 'index').read_bytes(), 32 if object_format == 'sha256' else 20))
+                entries = list(cross_review.no_change._index_entries((repo / '.git' / 'index').read_bytes(),
+                                                                     object_format))
                 self.assertEqual([(path, entry[:3]) for path, entry in entries], listed)
                 self.assertEqual([entry[3] for _path, entry in entries], [0, 0, 0, 0x4000])
-        for header in (b'DIRC\0\0\0\5\0\0\0\0', b'CRID\0\0\0\2\0\0\0\0'):
-            with self.subTest(header=header), self.assertRaises(ValueError):
-                next(cross_review.no_change._index_entries(header, 20))
+
+    def test_index_reader_rejects_an_index_that_git_would_not_read_as_written(self):
+        run = self.git_workspace()
+
+        def index(version):
+            """The index of the entries ab and cd, without its trailing checksum."""
+            repo, _oid = self.index_repository(run, 'sha1', ('ab', 'cd'))
+            run('update-index', '--index-version', version, cwd=repo)
+            return (repo / '.git' / 'index').read_bytes()[:-20]
+
+        def read(body, checksum=None):
+            return [path for path, _entry in cross_review.no_change._index_entries(
+                body + (hashlib.sha1(body).digest() if checksum is None else checksum), 'sha1')]
+
+        v2, v4 = index('2'), index('4')
+        # Git may ignore an optional extension, signed with a capital letter.
+        self.assertEqual(read(v2 + b'TREE\0\0\0\0'), [b'ab', b'cd'])
+        # The header, the 72 bytes of the entry ab (its path ends at 77, its padding at 84) and the entry cd.
+        count = partial(struct.pack, '>L')
+        for name, body, checksum in (
+                ('no checksum, as with index.skipHash', v2, bytes(20)),
+                ('damaged', v2[:-1] + b'x', hashlib.sha1(v2).digest()),
+                ('unsupported version', b'DIRC' + count(5) + v2[8:], None),
+                ('wrong signature', b'CRID' + v2[4:], None),
+                ('more entries than the file holds', v2[:8] + count(3) + v2[12:], None),
+                ('padding cut off', v2[:-1], None),
+                ('padding that is not NUL', v2[:83] + b'x' + v2[84:], None),
+                ('duplicate entry', v2[:8] + count(3) + v2[12:84] + v2[12:], None),
+                ('version 4 strip longer than the previous path', v4[:74] + b'\1' + v4[75:], None),
+                ('version 4 path offset cut off', v4[:8] + count(3) + v4[12:] + bytes(62), None),
+                ('split index', v2 + b'link' + count(20) + bytes(20), None),
+                ('sparse directories', v2 + b'sdir' + count(0), None),
+                ('extension out of bounds', v2 + b'TREE' + count(1), None),
+                ('extension header cut off', v2 + b'TRE', None)):
+            with self.subTest(name), self.assertRaises(ValueError):
+                read(body, checksum)
 
     @unittest.skipIf(os.name == 'nt', 'Creating symbolic links needs a privilege on Windows')
     def test_submodule_replaced_by_a_link_to_a_matching_checkout_needs_review(self):
