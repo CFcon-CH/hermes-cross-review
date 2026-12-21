@@ -54,16 +54,25 @@ def _entries(output):
     return {path: fields.split(b' ') for fields, path in records}
 
 
+def _windows():
+    """Whether Git for Windows decides the checkout: it records no executable bits and, without core.symlinks,
+    no symbolic links, and with core.symlinks it counts a regular file in a link's place as a change of type."""
+    return os.name == 'nt'
+
+
 def _worktree_entry(path, mode, algorithm):
     """Return the mode and object ID of a tracked path's raw content as Git would stage it without filters, or None."""
+    if mode == b'120000' and _windows():
+        # Whether a placeholder file holding the target is the link depends on core.symlinks, which is not read here.
+        return None
     try:
         info = os.lstat(path)
         if stat.S_ISLNK(info.st_mode):
             mode, target = b'120000', os.fsencode(os.readlink(path))
             digest = hashlib.new(algorithm, b'blob %d\0' % len(target) + target)
         elif stat.S_ISREG(info.st_mode):
-            # Git for Windows records neither executable bits nor, by default, symbolic links: keep the index's mode.
-            mode = mode if os.name == 'nt' else b'100755' if info.st_mode & stat.S_IXUSR else b'100644'
+            # Git for Windows records no executable bits: keep the index's mode.
+            mode = mode if _windows() else b'100755' if info.st_mode & stat.S_IXUSR else b'100644'
             # Hash in chunks. A file that changes size after lstat cannot match any blob of this header.
             with path.open('rb') as file:
                 digest = hashlib.file_digest(file, partial(hashlib.new, algorithm, b'blob %d\0' % info.st_size))
@@ -74,46 +83,76 @@ def _worktree_entry(path, mode, algorithm):
     return mode, digest.hexdigest().encode()
 
 
+def _unpack(layout, data, offset):
+    """struct.unpack_from that reports data too short for the layout as a ValueError."""
+    try:
+        return struct.unpack_from(layout, data, offset)
+    except struct.error as error:
+        raise ValueError(f'Truncated Git index: {error}') from None
+
+
 def _varint(data, offset):
     """Decode the offset varint of an index version 4 entry; return it and the offset after it."""
-    byte = data[offset]
+    byte, = _unpack('B', data, offset)
     value = byte & 0x7F
     while byte & 0x80:
         offset += 1
-        byte = data[offset]
+        byte, = _unpack('B', data, offset)
         value = ((value + 1) << 7) | (byte & 0x7F)
     return value, offset + 1
 
 
-def _index_entries(data, hash_size):
+def _index_entries(data, algorithm):
     """Read a Git index file (versions 2 to 4) without Git.
 
     Yield each entry's path and its mode, object ID, stage and extended flags,
-    which hold the intent-to-add bit that ls-files does not show.
+    which hold the intent-to-add bit that ls-files does not show. Raise
+    ValueError for an index that Git would not read as written or whose entries
+    it does not hold itself: a wrong checksum, an entry or extension out of
+    bounds, padding that is not NUL, a duplicate entry or a required extension,
+    such as the link of a split index or the sparse directories of a sparse one.
     """
-    signature, version, count = struct.unpack_from('>4sLL', data)
+    size = hashlib.new(algorithm).digest_size
+    data, checksum = data[:-size], data[-size:]
+    if hashlib.new(algorithm, data).digest() != checksum:
+        raise ValueError('Git index checksum mismatch')
+    signature, version, count = _unpack('>4sLL', data, 0)
     if signature != b'DIRC' or version not in (2, 3, 4):
         raise ValueError(f'Unsupported Git index version {version}')
-    offset, path = 12, b''
+    offset, path, seen = 12, b'', set()
     for _ in range(count):
         # 40 bytes of times, device, inode, mode, owner and size, the object ID and 16 bits of flags.
-        mode, = struct.unpack_from('>L', data, offset + 24)
-        oid = data[offset + 40:offset + 40 + hash_size].hex().encode()
-        flags, = struct.unpack_from('>H', data, offset + 40 + hash_size)
-        start, extended = offset + 42 + hash_size, 0
+        mode, = _unpack('>L', data, offset + 24)
+        flags, = _unpack('>H', data, offset + 40 + size)
+        oid = data[offset + 40:offset + 40 + size].hex().encode()
+        start, extended = offset + 42 + size, 0
         if flags & 0x4000:
-            extended, = struct.unpack_from('>H', data, start)
+            extended, = _unpack('>H', data, start)
             start += 2
         if version == 4:  # The path drops a number of bytes from the end of the previous path and adds a suffix.
             strip, start = _varint(data, start)
             end = data.index(b'\0', start)
+            if strip > len(path):
+                raise ValueError('Git index path strips more than the previous path')
             path = path[:len(path) - strip] + data[start:end]
             offset = end + 1
         else:  # One to eight NUL bytes end the path and pad the entry to a multiple of eight bytes.
             end = data.index(b'\0', start)
             path = data[start:end]
             offset += (end - offset + 8) & ~7
-        yield path, (b'%06o' % mode, oid, b'%d' % (flags >> 12 & 3), extended)
+            if data[end:offset] != bytes(offset - end):
+                raise ValueError('Git index entry padding is not NUL')
+        stage = flags >> 12 & 3
+        if (path, stage) in seen:
+            raise ValueError('Duplicate Git index entry')
+        seen.add((path, stage))
+        yield path, (b'%06o' % mode, oid, b'%d' % stage, extended)
+    while offset < len(data):
+        # Git may ignore an optional extension, signed with a capital letter, but needs a required one.
+        name, length = _unpack('>4sL', data, offset)
+        offset += 8 + length
+        if not name[:1].isupper() or offset > len(data):
+            raise ValueError(f'Git index extension {name!r} is required or out of bounds')
 
 
 def _real_directory(path):
@@ -144,13 +183,17 @@ def _checkout(checkout):
     # The tag is lowercase for assume-unchanged and S for skip-worktree entries; a stage other than 0 is a conflict.
     index = _entries(_git(checkout, 'ls-files', '--stage', '-v', '-z'))
     tree = _entries(_git(checkout, 'ls-tree', '-r', '-z', '--full-tree', head.decode()))
-    # The index file must hold exactly the listed entries (a split or sparse index does not), none with an
-    # extended flag such as intent-to-add, which Git counts as a change though ls-files shows the indexed blob.
-    entries = dict(_index_entries((checkout / os.fsdecode(index_file)).read_bytes(),
-                                  hashlib.new(algorithm).digest_size))
+    # The index file must hold exactly the listed entries, none with an extended flag such as intent-to-add,
+    # which Git counts as a change though ls-files shows the indexed blob. An index that is damaged, split or
+    # sparse, or that needs another extension, is no evidence: the checkout is not clean.
+    try:
+        entries = dict(_index_entries((checkout / os.fsdecode(index_file)).read_bytes(), algorithm))
+    except ValueError:
+        entries = None
     # Nothing staged, and no untracked or ignored file. Git warns about a directory it cannot read: that is no
     # evidence, so the warning counts like an untracked file.
-    clean = ({path: (mode, oid, stage) for path, (_tag, mode, oid, stage) in index.items()}
+    clean = (entries is not None
+             and {path: (mode, oid, stage) for path, (_tag, mode, oid, stage) in index.items()}
              == {path: entry[:3] for path, entry in entries.items()}
              and not any(entry[3] for entry in entries.values())
              and {path: (mode, oid) for path, (_tag, mode, oid, _stage) in index.items()}
