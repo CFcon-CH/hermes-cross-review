@@ -4,8 +4,10 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -68,7 +70,7 @@ class WorkerTest(unittest.TestCase):
             conn.execute("INSERT INTO task_events VALUES (NULL, ?, 12, 'claimed', ?)",
                          (TASK, '{}'))
             for column in ('workspace_kind', 'workspace_path', 'branch_name', 'project_id',
-                           'completion_contract', 'title', 'body', 'result'):
+                           'completion_contract', 'title', 'body', 'result', 'created_at'):
                 conn.execute(f'ALTER TABLE tasks ADD COLUMN {column} TEXT')
             conn.executescript('CREATE TABLE task_comments (task_id, body); '
                                'CREATE TABLE task_runs (task_id, summary, metadata);')
@@ -115,8 +117,8 @@ class WorkerTest(unittest.TestCase):
 
     def mark_local_workspace(self, kind='scratch'):
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("UPDATE tasks SET workspace_kind = ?, workspace_path = ?, completion_contract = 'local-only'",
-                         (kind, str(self.workspace)))
+            conn.execute("UPDATE tasks SET workspace_kind = ?, workspace_path = ?, completion_contract = 'local-only', "
+                         "created_at = ?", (kind, str(self.workspace), int(time.time())))
 
     def test_empty_local_scratch_can_complete_with_audit(self):
         self.mark_local_workspace()
@@ -169,13 +171,14 @@ class WorkerTest(unittest.TestCase):
         git = shutil.which('git', path=os.defpath + os.pathsep + os.environ.get('PATH', ''))
         self.assertIsNotNone(git)
 
-        def run(*args):
-            subprocess.run((git, *args), cwd=self.workspace, check=True, capture_output=True)
+        def run(*args, env=None):
+            subprocess.run((git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args),
+                           cwd=self.workspace, check=True, capture_output=True, env=env)
 
         run('init', '-q')
         (self.workspace / 'tracked.py').write_text('value = 1\n', encoding='utf-8')
         run('add', '.')
-        run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base')
+        run('commit', '-qm', 'base', env=os.environ | {'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z'})
         run('update-ref', 'refs/remotes/origin/main', 'HEAD')
         with patch.dict(self.env, {'PATH': str(Path(git).parent)}):
             self.assertBlocked(self.call(COMPLETE), 'Code cards')
@@ -190,7 +193,15 @@ class WorkerTest(unittest.TestCase):
             self.assertBlocked(self.call(COMPLETE), 'Code cards')
             run('add', '.')
             self.assertBlocked(self.call(COMPLETE), 'Code cards')
-            run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'local')
+            run('stash', '-q')
+            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+            run('stash', 'drop', '-q')
+            self.assertIsNone(self.call(COMPLETE))
+            (self.workspace / 'tracked.py').write_text('value = 3\n', encoding='utf-8')
+            run('commit', '-qam', 'local')
+            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+            # A branch pushed during the card still counts, even from a clean detached HEAD.
+            run('update-ref', 'refs/remotes/origin/feature', 'HEAD')
             self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
     def test_authorized_handoff_clears_pins_before_commenting(self):
@@ -261,15 +272,33 @@ class WorkerTest(unittest.TestCase):
             self.assertIsNone(self.call(REVIEW, reviewer=PEER))
             dispatch.assert_called_once_with('budget_status', {})
 
-    def test_known_limit_without_future_reset_does_not_park_or_handoff(self):
-        for stale, reset in ((False, None), (False, '2000-01-01T00:00:00Z'), (True, '2090-01-01T00:00:00Z')):
-            reading = {'state': 'critical', 'profiles': {PEER: 'critical'}, 'stale': stale,
+    def test_known_limit_without_future_reset_parks_for_the_fallback_interval(self):
+        for reset in (None, '2000-01-01T00:00:00Z'):
+            reading = {'state': 'critical', 'profiles': {PEER: 'critical'},
                        'windows': [{'state': 'critical', 'reset_at': reset}]}
-            with (self.subTest(stale=stale, reset=reset), patch.object(
-                    self.ctx, 'dispatch_tool', return_value=json.dumps({'runtimes': {'claude': reading}})) as dispatch):
-                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'no future budget reset')
-                dispatch.assert_called_once_with('budget_status', {})
+            start = datetime.now(UTC).replace(microsecond=0)
+            with (self.subTest(reset=reset), patch.object(self.ctx, 'dispatch_tool', side_effect=[
+                    json.dumps({'runtimes': {'claude': reading}}),
+                    json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch):
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+            until = datetime.fromisoformat(dispatch.call_args.args[1]['until'])
+            self.assertLessEqual(start + timedelta(hours=1), until)
+            self.assertLessEqual(until, datetime.now(UTC) + timedelta(hours=1))
         self.connect.assert_not_called()
+
+    def test_reviewer_profile_state_decides_over_runtime_state(self):
+        model_limited = {'state': 'ok', 'profiles': {PEER: 'exhausted'}, 'windows': [
+            {'state': 'ok', 'reset_at': '2090-01-01T00:00:00Z'},
+            {'state': 'exhausted', 'reset_at': '2090-01-03T00:00:00Z'}]}
+        with patch.object(self.ctx, 'dispatch_tool', side_effect=[
+                json.dumps({'runtimes': {'claude': model_limited}}),
+                json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch:
+            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+        self.assertEqual(dispatch.call_args.args[1]['until'], '2090-01-03T00:00:00+00:00')
+        on_credits = {'state': 'exhausted', 'profiles': {PEER: 'on_credits'},
+                      'windows': [{'state': 'exhausted', 'reset_at': '2090-01-03T00:00:00Z'}]}
+        with patch.object(self.ctx, 'dispatch_tool', return_value=json.dumps({'runtimes': {'claude': on_credits}})):
+            self.assertIsNone(self.call(REVIEW, reviewer=PEER))
 
     def test_latest_limiting_window_sets_reset_and_ignores_healthy_window(self):
         reading = {'state': 'exhausted', 'profiles': {PEER: 'exhausted'}, 'windows': [
