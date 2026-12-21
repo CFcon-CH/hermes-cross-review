@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -110,13 +111,42 @@ def run_probe(home):
             outcome = json.loads(tools._handle_complete({'summary': 'No changes'}))
             assert outcome['ok'] and status(reviewed) == 'done', outcome
 
+        # The native claim fires kanban_task_claimed, which records the Git baseline before any worker runs.
+        checkout = home.parent / 'git-workspace'
+        checkout.mkdir()
+
+        def git(*args):
+            subprocess.run(('git', '-c', 'user.name=Probe', '-c', 'user.email=probe@example.invalid', *args),
+                           cwd=checkout, check=True, capture_output=True)
+
+        git('init', '-q')
+        (checkout / 'tracked.txt').write_text('base\n', encoding='utf-8')
+        git('add', '.')
+        git('commit', '-qm', 'base')
+        git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        git('checkout', '-q', '--detach')
+        for change in (False, True):
+            checked = kb.create_task(conn, title='Read-only check', assignee=builder, workspace_kind='dir',
+                                     workspace_path=str(checkout), completion_contract='local-only')
+            claim = kb.claim_task(conn, checked, claimer='baseline-probe')
+            if change:
+                (checkout / 'tracked.txt').write_text('changed\n', encoding='utf-8')
+                git('stash', '-q')
+                git('stash', 'drop', '-q')
+            with patch.dict(os.environ, worker_pins(claim, builder)):
+                result = veto('kanban_complete', {'summary': 'No changes'})
+                assert (result is None) is not change, result
+        print('Native baseline: claim hook snapshot -> clean checkout completes; a dropped stash needs review')
+
         reset = '2090-01-01T12:00:00+00:00'
         deadline = int(datetime.fromisoformat(reset).timestamp())
         reviewer = 'probe-reviewer'
         registry.register('budget_status', 'budget-guard', {'name': 'budget_status', 'parameters': {}},
                           lambda _args, **_kw: json.dumps({'runtimes': {'claude': {
                               'state': 'critical', 'stale': False, 'profiles': {reviewer: 'critical'},
-                              'windows': [{'state': 'critical', 'reset_at': reset}],
+                              'windows': [{'label': 'Weekly', 'scope': 'account', 'used_percent': 95.0,
+                                           'reset_at': reset, 'state': 'critical', 'forecast_raised': False,
+                                           'model': '', 'projected_full': False}],
                           }}}))
         code = kb.create_task(conn, title='Code with held review', assignee='probe-builder',
                               completion_contract='CFcon-CH/probe')

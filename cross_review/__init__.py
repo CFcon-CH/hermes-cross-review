@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import sqlite3
-from contextlib import ExitStack, closing
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,6 +19,7 @@ DEFAULT_REVIEWERS = {
     "basalt-local": "claude-engineering",
     "omlx-local": "claude-engineering",
 }
+CLAIM_UNVERIFIED = "Cross-review could not verify the active Kanban claim; ask the operator to check worker state."
 COMPLETE = "kanban_complete"
 REQUEST_REVIEW = "kanban_request_review"
 
@@ -193,18 +194,21 @@ def register(ctx):
         builder = profile in configured_builders or profile in DEFAULT_REVIEWERS
         if not builder and profile not in review_targets:
             return None
-        with ExitStack() as snapshot:
-            return decide(snapshot, tool_name, args, task, profile, builder, reviewers)
-
-    def decide(snapshot, tool_name, args, task, profile, builder, reviewers):
         try:
             uri = Path(os.environ["HERMES_KANBAN_DB"]).resolve().as_uri() + "?mode=ro"
-            conn = snapshot.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=1)))
+            board_db = closing(sqlite3.connect(uri, uri=True, timeout=1))
+        except Exception:
+            return _block(CLAIM_UNVERIFIED)
+        with board_db as conn:
+            return decide(conn, tool_name, args, task, profile, builder, reviewers)
+
+    def decide(conn, tool_name, args, task, profile, builder, reviewers):
+        try:
             conn.row_factory = sqlite3.Row
             card = _claim(conn, task, profile)
             review_run = json.loads(card['claim_payload']).get('source_status', 'ready') == 'review'
         except Exception:
-            return _block("Cross-review could not verify the active Kanban claim; ask the operator to check worker state.")
+            return _block(CLAIM_UNVERIFIED)
         if review_run:
             if tool_name == COMPLETE:
                 return None
@@ -226,5 +230,16 @@ def register(ctx):
         except Exception:
             return _block("Cross-review could not evaluate the exception or tool arguments; ask the operator to check plugin settings.")
 
+    def claimed(task_id, board, **_context):
+        # Fires in the dispatcher after the claim commits, before the worker starts.
+        try:
+            from hermes_cli.kanban_db_connect import connect_closing, write_txn
+
+            with connect_closing(board=board) as conn:
+                no_change.record_baseline(conn, task_id, write_txn)
+        except Exception:
+            LOG.exception("Cannot record the no-change baseline for %s/%s", board, task_id)
+
     ctx.register_hook("pre_tool_call", guard)
+    ctx.register_hook("kanban_task_claimed", claimed)
     second_opinion.register(ctx)
