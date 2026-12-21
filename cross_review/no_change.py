@@ -48,6 +48,19 @@ def _repository_state(workspace):
         ('rev-parse', 'HEAD'), ('for-each-ref',), ('count-objects', '-v'))).decode()
 
 
+def _status(workspace):
+    return _git(workspace, 'status', '--porcelain=v2', '--branch', '--untracked-files=all',
+                '--ignored=matching', '--ignore-submodules=none').splitlines()
+
+
+def _clean(workspace, status):
+    """Whether the checkout has no staged, unstaged, untracked, ignored or index-hidden files."""
+    if not all(line.startswith(b'# ') for line in status):
+        return False
+    # Status reports assume-unchanged (lowercase tag) and skip-worktree (S) files as clean.
+    return not any(line[:1].islower() or line[:1] == b'S' for line in _git(workspace, 'ls-files', '-v').splitlines())
+
+
 def record_baseline(conn, task_id, write_txn):
     """Record a Git workspace's state when its card's first run is claimed, before the worker starts."""
     card = conn.execute('SELECT * FROM tasks WHERE id = ?', (task_id,)).fetchone()
@@ -60,29 +73,32 @@ def record_baseline(conn, task_id, write_txn):
         return
     workspace = workspace.resolve(strict=True)
     state = _repository_state(workspace)
+    # A change present at the claim could be removed during the card; only a clean start can prove no change.
+    clean = int(_clean(workspace, _status(workspace)))
     with write_txn(conn):
         conn.execute(f'CREATE TABLE IF NOT EXISTS {BASELINES} '
-                     '(task_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, state TEXT NOT NULL)')
-        conn.execute(f'INSERT OR IGNORE INTO {BASELINES} VALUES (?, ?, ?)', (task_id, str(workspace), state))
+                     '(task_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, state TEXT NOT NULL, clean INTEGER)')
+        if 'clean' not in (column[1] for column in conn.execute(f'PRAGMA table_info({BASELINES})')):
+            # Rows from an older plugin keep NULL: they never proved a clean claim.
+            conn.execute(f'ALTER TABLE {BASELINES} ADD COLUMN clean INTEGER')
+        conn.execute(f'INSERT OR IGNORE INTO {BASELINES} (task_id, workspace, state, clean) VALUES (?, ?, ?, ?)',
+                     (task_id, str(workspace), state, clean))
 
 
 def _baseline(conn, task_id):
     try:
-        return conn.execute(f'SELECT workspace, state FROM {BASELINES} WHERE task_id = ?', (task_id,)).fetchone()
+        return conn.execute(f'SELECT workspace, state, clean FROM {BASELINES} WHERE task_id = ?',
+                            (task_id,)).fetchone()
     except sqlite3.OperationalError:
-        return None  # No card on this board has a baseline yet.
+        return None  # No card on this board has a (current) baseline yet.
 
 
 def _unchanged_checkout(conn, task_id, workspace):
     baseline = _baseline(conn, task_id)
-    if baseline is None or baseline[0] != str(workspace):
+    if baseline is None or baseline[0] != str(workspace) or baseline[2] != 1:
         return False
-    status = _git(workspace, 'status', '--porcelain=v2', '--branch', '--untracked-files=all',
-                  '--ignored=matching', '--ignore-submodules=none').splitlines()
-    if b'# branch.head (detached)' not in status or not all(line.startswith(b'# ') for line in status):
-        return False
-    # Status reports assume-unchanged (lowercase tag) and skip-worktree (S) files as clean.
-    if any(line[:1].islower() or line[:1] == b'S' for line in _git(workspace, 'ls-files', '-v').splitlines()):
+    status = _status(workspace)
+    if b'# branch.head (detached)' not in status or not _clean(workspace, status):
         return False
     # Prove that a locally known remote branch contains HEAD, without a network request.
     return _repository_state(workspace) == baseline[1] and bool(

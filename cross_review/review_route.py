@@ -18,19 +18,24 @@ def _future(stamp, now):
     return parsed.astimezone(UTC) if parsed > now else None
 
 
+def _entry(mapping, key):
+    return mapping.get(key) if isinstance(mapping, dict) else None
+
+
 def _budget_hold(ctx, reviewer):
     """Return whether Budget Guard holds the reviewer profile's route, and that profile's reset."""
     # Budget Guard is optional. Its status tool is cache-only and resolves each
     # profile's model and reset from its own settings; this plugin reads neither.
     try:
-        data = json.loads(ctx.dispatch_tool('budget_status', {}))
-        for reading in data.get('runtimes', {}).values():
-            if reading['profiles'].get(reviewer) in LIMITED:
-                # An older Budget Guard reports no profile_details: the reset is unknown.
-                detail = (reading.get('profile_details') or {}).get(reviewer) or {}
-                return True, detail.get('resets_at')
+        readings = list(json.loads(ctx.dispatch_tool('budget_status', {})).get('runtimes', {}).values())
     except contained():
-        pass  # Unavailable data is not evidence of a closed route.
+        return False, None  # Unavailable data is not evidence of a closed route.
+    for reading in readings:
+        # A malformed reading is no evidence either way; another reading may still hold the route.
+        if _entry(_entry(reading, 'profiles'), reviewer) in LIMITED:
+            # Once held, malformed or absent details (an older Budget Guard has no
+            # profile_details) only make the reset unknown; they never lift the hold.
+            return True, _entry(_entry(_entry(reading, 'profile_details'), reviewer), 'resets_at')
     return False, None
 
 
@@ -47,8 +52,11 @@ def deferral(ctx, board, reviewer, now):
         budget_reset = _future(stamp, now)
     except (TypeError, ValueError):
         budget_reset = None
-    # Without a known future reset, retry later rather than skip or block the review.
-    return max(filter(None, [rule_reset, budget_reset]), default=(now + FALLBACK).replace(microsecond=0))
+    if budget_reset is None:
+        # Without a known future reset, retry later rather than skip or block the review.
+        # The fallback never shortens a later operator hold.
+        budget_reset = (now + FALLBACK).replace(microsecond=0)
+    return max(filter(None, [rule_reset, budget_reset]))
 
 
 def park(ctx, board, task, reviewer, reset):
