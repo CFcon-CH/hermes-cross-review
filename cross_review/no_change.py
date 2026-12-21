@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -11,6 +12,7 @@ PR = re.compile(
     r'|"(?:pr_url|published_pr|pull_request_url|merge_request_url)"\s*:\s*"[^\s"]',
     re.IGNORECASE,
 )
+BASELINES = 'cross_review_baselines'
 
 
 def _git(workspace, *args):
@@ -24,29 +26,69 @@ def _git(workspace, *args):
     )
 
 
-def _clean_workspace(path, since):
+def _local_card(card):
+    return (card['completion_contract'] in (None, 'local-only')
+            and card['workspace_kind'] in ('dir', 'scratch')
+            and not (card['branch_name'] or card['project_id']) and bool(card['workspace_path']))
+
+
+def _repository_state(workspace):
+    # HEAD, every ref (branches, tags, remote-tracking refs, the stash) and the
+    # object store, which still holds a dropped stash or a deleted branch.
+    return b'\0'.join(_git(workspace, *args) for args in (
+        ('rev-parse', 'HEAD'), ('for-each-ref',), ('count-objects', '-v'))).decode()
+
+
+def record_baseline(conn, task_id, write_txn):
+    """Record a Git workspace's state when its card's first run is claimed, before the worker starts."""
+    card = conn.execute('SELECT * FROM tasks WHERE id = ?', (task_id,)).fetchone()
+    runs, = conn.execute('SELECT COUNT(*) FROM task_runs WHERE task_id = ?', (task_id,)).fetchone()
+    # A later run cannot vouch for work done before it.
+    if card is None or runs != 1 or not _local_card(card) or not (Path(card['workspace_path']) / '.git').exists():
+        return
+    workspace = Path(card['workspace_path']).resolve(strict=True)
+    state = _repository_state(workspace)
+    with write_txn(conn):
+        conn.execute(f'CREATE TABLE IF NOT EXISTS {BASELINES} '
+                     '(task_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, state TEXT NOT NULL)')
+        conn.execute(f'INSERT OR IGNORE INTO {BASELINES} VALUES (?, ?, ?)', (task_id, str(workspace), state))
+
+
+def _baseline(conn, task_id):
+    try:
+        return conn.execute(f'SELECT workspace, state FROM {BASELINES} WHERE task_id = ?', (task_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return None  # No card on this board has a baseline yet.
+
+
+def _unchanged_checkout(conn, task_id, workspace):
+    baseline = _baseline(conn, task_id)
+    if baseline is None or baseline[0] != str(workspace):
+        return False
+    status = _git(workspace, 'status', '--porcelain=v2', '--branch', '--untracked-files=all',
+                  '--ignored=matching', '--ignore-submodules=none').splitlines()
+    if b'# branch.head (detached)' not in status or not all(line.startswith(b'# ') for line in status):
+        return False
+    # Status reports assume-unchanged (lowercase tag) and skip-worktree (S) files as clean.
+    if any(line[:1].islower() or line[:1] == b'S' for line in _git(workspace, 'ls-files', '-v').splitlines()):
+        return False
+    # Prove that a locally known remote branch contains HEAD, without a network request.
+    return _repository_state(workspace) == baseline[1] and bool(
+        _git(workspace, 'for-each-ref', '--contains=HEAD', '--count=1', 'refs/remotes/'))
+
+
+def _clean_workspace(conn, task_id, path):
     workspace = Path(path).resolve(strict=True)
     if not (workspace / '.git').exists():
         # A plain workspace must be empty and not be a subdirectory of Git.
         return next(workspace.iterdir(), None) is None and not any(
             (parent / '.git').exists() for parent in workspace.parents
         )
-    status = _git(workspace, 'status', '--porcelain=v2', '--branch', '--untracked-files=all',
-                  '--ignored=matching', '--ignore-submodules=none').splitlines()
-    if b'# branch.head (detached)' not in status or not all(line.startswith(b'# ') for line in status):
-        return False
-    # A clean checkout can hide work in commits made since the card was
-    # created: a stash, a local branch or a pushed branch. Any such commit is a
-    # change. Otherwise prove that a locally known remote branch contains HEAD,
-    # without a network request.
-    return not _git(workspace, 'rev-list', '--all', f'--max-age={since}', '--max-count=1') and bool(
-        _git(workspace, 'for-each-ref', '--contains=HEAD', '--count=1', 'refs/remotes/'))
+    return _unchanged_checkout(conn, task_id, workspace)
 
 
 def eligible(conn, card, args):
-    if (card['completion_contract'] not in (None, 'local-only')
-            or card['workspace_kind'] not in ('dir', 'scratch')
-            or card['branch_name'] or card['project_id'] or not card['workspace_path']):
+    if not _local_card(card):
         return False
     if PR.search(json.dumps([args, card['title'], card['body'], card['result']])):
         return False
@@ -55,4 +97,4 @@ def eligible(conn, card, args):
                            (card['id'], card['id']))
     if any(PR.search(' '.join(filter(None, row))) for row in history):
         return False
-    return _clean_workspace(card['workspace_path'], int(card['created_at']))
+    return _clean_workspace(conn, card['id'], card['workspace_path'])

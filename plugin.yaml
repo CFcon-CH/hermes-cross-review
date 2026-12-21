@@ -6,6 +6,7 @@ description: Require a named peer to review Kanban code work on the same card, w
 license: Apache-2.0
 provides_hooks:
   - pre_tool_call
+  - kanban_task_claimed
   - kanban_task_blocked
   - kanban_task_completed
 provides_tools:

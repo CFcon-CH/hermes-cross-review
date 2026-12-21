@@ -25,6 +25,7 @@ capabilities:
     - cross_review_kanban_unblock
   provides_hooks:
     - pre_tool_call
+    - kanban_task_claimed
     - kanban_task_blocked
     - kanban_task_completed
   provides_middleware: []

@@ -4,9 +4,8 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-import time
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,16 +20,38 @@ REVIEW = "kanban_request_review"
 COMPLETE = "kanban_complete"
 
 
+def window(state, reset, scope='account', model=''):
+    """A window as Budget Guard's budget_status serializes it (dataclasses.asdict of states.Window)."""
+    return {'label': f'{model.title()} week' if model else 'Weekly', 'scope': scope, 'used_percent': 95.0,
+            'reset_at': reset, 'state': state, 'forecast_raised': False, 'model': model, 'projected_full': False}
+
+
+def budget_status(sonnet_reset):
+    """budget_status output of hermes-budget-guard 4cd5ffc (status_tool.status_json) for the profiles
+    {claude-engineering: claude, opus-advisor: claude} with profile_models {claude-engineering: Sonnet,
+    opus-advisor: opus}: account windows healthy, the Sonnet week critical, the Opus week exhausted."""
+    windows = [window('ok', '2090-01-01T05:00:00+00:00') | {'label': 'Session', 'used_percent': 40.0},
+               window('ok', '2090-01-06T00:00:00+00:00') | {'used_percent': 50.0},
+               window('critical', sonnet_reset, 'model', 'sonnet') | {'used_percent': 92.0},
+               window('exhausted', '2090-01-05T00:00:00+00:00', 'model', 'opus') | {'used_percent': 100.0}]
+    return json.dumps({'evaluated_at': '2090-01-01T00:00:00+00:00', 'runtimes': {'claude': {
+        'state': 'ok', 'provider': 'claude-subscription', 'fetched_at': '2089-12-31T23:00:00+00:00', 'stale': False,
+        'windows': windows, 'warnings': [], 'profiles': {PEER: 'critical', 'opus-advisor': 'exhausted'},
+        'credits': None}}, 'warnings': []})
+
+
 class Context:
     def __init__(self):
         self.settings = {}
         self.comments = []
         self.reply = '{"ok": true}'
+        self.hooks = {}
 
     def get_config(self, key, default):
         return self.settings.get(key, default)
 
     def register_hook(self, name, callback):
+        self.hooks[name] = callback
         if name == "pre_tool_call":
             self.callback = callback
 
@@ -70,7 +91,7 @@ class WorkerTest(unittest.TestCase):
             conn.execute("INSERT INTO task_events VALUES (NULL, ?, 12, 'claimed', ?)",
                          (TASK, '{}'))
             for column in ('workspace_kind', 'workspace_path', 'branch_name', 'project_id',
-                           'completion_contract', 'title', 'body', 'result', 'created_at'):
+                           'completion_contract', 'title', 'body', 'result'):
                 conn.execute(f'ALTER TABLE tasks ADD COLUMN {column} TEXT')
             conn.executescript('CREATE TABLE task_comments (task_id, body); '
                                'CREATE TABLE task_runs (task_id, summary, metadata);')
@@ -78,13 +99,27 @@ class WorkerTest(unittest.TestCase):
         self.get_task = Mock(side_effect=self.read_card)
         self.clear_override = Mock(side_effect=self.set_model_override)
         self.host = SimpleNamespace(get_task=self.get_task, set_model_override=self.clear_override)
-        self.host_connection = SimpleNamespace(connect=self.connect)
+        self.host_connection = SimpleNamespace(connect=self.connect, connect_closing=self.connect_closing,
+                                               write_txn=self.write_txn)
         self.enterContext(patch.dict('sys.modules', {
             'hermes_cli.kanban_db_connect': self.host_connection,
             'hermes_cli.kanban_db': self.host,
         }))
         self.ctx = Context()
         cross_review.register(self.ctx)
+
+    @contextmanager
+    def connect_closing(self, *, board):
+        self.assertEqual(board, 'work')
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+
+    @staticmethod
+    @contextmanager
+    def write_txn(conn):
+        with conn:
+            yield
 
     @staticmethod
     def read_card(conn, task):
@@ -117,8 +152,8 @@ class WorkerTest(unittest.TestCase):
 
     def mark_local_workspace(self, kind='scratch'):
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("UPDATE tasks SET workspace_kind = ?, workspace_path = ?, completion_contract = 'local-only', "
-                         "created_at = ?", (kind, str(self.workspace), int(time.time())))
+            conn.execute("UPDATE tasks SET workspace_kind = ?, workspace_path = ?, completion_contract = 'local-only'",
+                         (kind, str(self.workspace)))
 
     def test_empty_local_scratch_can_complete_with_audit(self):
         self.mark_local_workspace()
@@ -166,7 +201,8 @@ class WorkerTest(unittest.TestCase):
         (self.workspace.parent / '.git').mkdir()
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
-    def test_clean_detached_published_revision_can_complete(self):
+    def git_workspace(self):
+        """A detached checkout of a published commit, with git on the worker's PATH."""
         self.mark_local_workspace('dir')
         git = shutil.which('git', path=os.defpath + os.pathsep + os.environ.get('PATH', ''))
         self.assertIsNotNone(git)
@@ -178,31 +214,134 @@ class WorkerTest(unittest.TestCase):
         run('init', '-q')
         (self.workspace / 'tracked.py').write_text('value = 1\n', encoding='utf-8')
         run('add', '.')
-        run('commit', '-qm', 'base', env=os.environ | {'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z'})
+        run('commit', '-qm', 'base')
         run('update-ref', 'refs/remotes/origin/main', 'HEAD')
-        with patch.dict(self.env, {'PATH': str(Path(git).parent)}):
-            self.assertBlocked(self.call(COMPLETE), 'Code cards')
-            run('checkout', '--detach', 'HEAD')
+        run('checkout', '-q', '--detach', 'HEAD')
+        self.env['PATH'] = str(Path(git).parent)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('INSERT INTO task_runs VALUES (?, ?, ?)', (TASK, None, None))
+        return run
+
+    def claim(self, task=TASK):
+        """Run the dispatcher's claim hook, as Hermes does before it spawns the worker."""
+        self.ctx.hooks['kanban_task_claimed'](task_id=task, board='work', assignee=BUILDER, run_id=12,
+                                              profile_name='default')
+
+    def reclaim(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('DROP TABLE IF EXISTS cross_review_baselines')
+        self.claim()
+
+    def test_clean_detached_published_revision_can_complete_against_its_claim_baseline(self):
+        run = self.git_workspace()
+        # No baseline: the checkout cannot show that the card left Git untouched.
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        self.claim()
+        self.assertIsNone(self.call(COMPLETE))
+        with patch.dict(self.env, {'GIT_DIR': str(self.workspace / 'not-the-board-repo')}):
             self.assertIsNone(self.call(COMPLETE))
-            with patch.dict(self.env, {'GIT_DIR': str(self.workspace / 'not-the-board-repo')}):
-                self.assertIsNone(self.call(COMPLETE))
-            (self.workspace / 'new.py').touch()
-            self.assertBlocked(self.call(COMPLETE), 'Code cards')
-            (self.workspace / 'new.py').unlink()
-            (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
-            self.assertBlocked(self.call(COMPLETE), 'Code cards')
-            run('add', '.')
-            self.assertBlocked(self.call(COMPLETE), 'Code cards')
-            run('stash', '-q')
-            self.assertBlocked(self.call(COMPLETE), 'Code cards')
-            run('stash', 'drop', '-q')
-            self.assertIsNone(self.call(COMPLETE))
-            (self.workspace / 'tracked.py').write_text('value = 3\n', encoding='utf-8')
-            run('commit', '-qam', 'local')
-            self.assertBlocked(self.call(COMPLETE), 'Code cards')
-            # A branch pushed during the card still counts, even from a clean detached HEAD.
-            run('update-ref', 'refs/remotes/origin/feature', 'HEAD')
-            self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        (self.workspace / 'new.py').touch()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        (self.workspace / 'new.py').unlink()
+        (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        run('add', '.')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        run('stash', '-q')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        # The checkout and refs match the baseline again, but the object store keeps the dropped work.
+        run('stash', 'drop', '-q')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_deleted_backdated_branch_still_needs_review(self):
+        run = self.git_workspace()
+        self.claim()
+        run('checkout', '-q', '-b', 'scratch')
+        (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
+        run('commit', '-qam', 'old-looking', env=os.environ | {
+            'GIT_AUTHOR_DATE': '2000-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z'})
+        run('checkout', '-q', '--detach', 'origin/main')
+        run('branch', '-qD', 'scratch')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_hidden_index_flags_and_moved_refs_need_review(self):
+        run = self.git_workspace()
+        for flag in ('--assume-unchanged', '--skip-worktree'):
+            with self.subTest(flag=flag):
+                self.reclaim()
+                run('update-index', flag, 'tracked.py')
+                (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
+                self.assertBlocked(self.call(COMPLETE), 'Code cards')
+                run('update-index', flag.replace('--', '--no-'), 'tracked.py')
+                run('checkout', '-q', '--', 'tracked.py')
+        self.reclaim()
+        self.assertIsNone(self.call(COMPLETE))
+        run('update-ref', 'refs/remotes/origin/feature', 'HEAD')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_refs_moved_before_the_claim_do_not_need_review(self):
+        run = self.git_workspace()
+        (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
+        run('commit', '-qam', 'published elsewhere')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.claim()
+        self.assertIsNone(self.call(COMPLETE))
+
+    def test_named_branch_or_unpublished_head_needs_review_despite_a_baseline(self):
+        run = self.git_workspace()
+        run('checkout', '-q', '-b', 'topic')
+        self.claim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
+        run('commit', '-qam', 'local')
+        run('checkout', '-q', '--detach', 'HEAD')
+        self.reclaim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_baseline_only_from_the_first_claim_of_the_recorded_workspace(self):
+        self.git_workspace()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('INSERT INTO task_runs VALUES (?, ?, ?)', (TASK, 'earlier run', None))
+        self.claim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('DELETE FROM task_runs WHERE summary IS NOT NULL')
+        self.claim()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE cross_review_baselines SET workspace = 'elsewhere'")
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_claim_hook_records_nothing_for_other_cards_or_plain_workspaces(self):
+        def baselines():
+            with closing(sqlite3.connect(self.db)) as conn:
+                return conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'cross_review_baselines'").fetchone()
+
+        self.mark_local_workspace()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('INSERT INTO task_runs VALUES (?, ?, ?)', (TASK, None, None))
+        self.claim()
+        self.assertIsNone(baselines())
+        self.workspace.rmdir()
+        self.claim()
+        self.workspace.mkdir()
+        self.git_workspace()
+        self.claim('t_missing')
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("DELETE FROM task_runs WHERE rowid > 1")
+            conn.execute("UPDATE tasks SET branch_name = 'topic'")
+        self.claim()
+        self.assertIsNone(baselines())
+
+    def test_claim_hook_failure_is_logged_without_a_baseline(self):
+        self.git_workspace()
+        with (patch.object(self.host_connection, 'connect_closing', side_effect=OSError('board unavailable')),
+              self.assertLogs(cross_review.__name__, 'ERROR')):
+            self.claim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        (self.workspace / '.git' / 'HEAD').write_text('not a ref\n', encoding='utf-8')
+        with self.assertLogs(cross_review.__name__, 'ERROR'):
+            self.claim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
     def test_authorized_handoff_clears_pins_before_commenting(self):
         dispatch = self.ctx.dispatch_tool
@@ -234,7 +373,7 @@ class WorkerTest(unittest.TestCase):
         return patch.object(self.ctx, 'dispatch_tool', side_effect=[json.dumps({'runtimes': {
             'codex': {'state': 'exhausted', 'profiles': {BUILDER: 'exhausted'}},
             'claude': {'state': state, 'profiles': {PEER: state}, 'stale': False,
-                       'windows': [{'state': state, 'reset_at': reset}]},
+                       'windows': [window(state, reset)]},
         }}), '{"ok": true, "status": "scheduled", "task_id": "t_fixture"}'])
 
     def test_limited_reviewer_is_scheduled_at_its_reset_without_clearing_pins(self):
@@ -272,39 +411,61 @@ class WorkerTest(unittest.TestCase):
             self.assertIsNone(self.call(REVIEW, reviewer=PEER))
             dispatch.assert_called_once_with('budget_status', {})
 
+    def assertFallbackPark(self, dispatch, start):
+        until = datetime.fromisoformat(dispatch.call_args.args[1]['until'])
+        self.assertLessEqual(start + timedelta(hours=1), until)
+        self.assertLessEqual(until, datetime.now(UTC) + timedelta(hours=1))
+
     def test_known_limit_without_future_reset_parks_for_the_fallback_interval(self):
         for reset in (None, '2000-01-01T00:00:00Z'):
             reading = {'state': 'critical', 'profiles': {PEER: 'critical'},
-                       'windows': [{'state': 'critical', 'reset_at': reset}]}
+                       'windows': [window('critical', reset)]}
             start = datetime.now(UTC).replace(microsecond=0)
             with (self.subTest(reset=reset), patch.object(self.ctx, 'dispatch_tool', side_effect=[
                     json.dumps({'runtimes': {'claude': reading}}),
                     json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch):
                 self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
-            until = datetime.fromisoformat(dispatch.call_args.args[1]['until'])
-            self.assertLessEqual(start + timedelta(hours=1), until)
-            self.assertLessEqual(until, datetime.now(UTC) + timedelta(hours=1))
+            self.assertFallbackPark(dispatch, start)
         self.connect.assert_not_called()
+
+    def test_real_budget_status_parks_until_the_reviewer_model_reset_only(self):
+        settings = {'profile_models': {PEER: 'Sonnet', 'opus-advisor': 'opus'}}
+        host = SimpleNamespace(load_config_readonly=lambda: {
+            'plugins': {'entries': {'hermes-budget-guard': {'settings': settings}}}})
+        # Another model's window must neither delay the reviewer nor replace the fallback.
+        for config, sonnet_reset, until in ((host, '2090-01-03T00:00:00+00:00', '2090-01-03T00:00:00+00:00'),
+                                            (host, None, None), (None, '2090-01-03T00:00:00+00:00', None)):
+            start = datetime.now(UTC).replace(microsecond=0)
+            with (self.subTest(config=config, sonnet_reset=sonnet_reset),
+                  patch.dict('sys.modules', {'hermes_cli.config': config}),
+                  patch.object(self.ctx, 'dispatch_tool', side_effect=[
+                      budget_status(sonnet_reset), json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})
+                  ]) as dispatch):
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+                if until:
+                    self.assertEqual(dispatch.call_args.args[1]['until'], until)
+                else:
+                    self.assertFallbackPark(dispatch, start)
 
     def test_reviewer_profile_state_decides_over_runtime_state(self):
         model_limited = {'state': 'ok', 'profiles': {PEER: 'exhausted'}, 'windows': [
-            {'state': 'ok', 'reset_at': '2090-01-01T00:00:00Z'},
-            {'state': 'exhausted', 'reset_at': '2090-01-03T00:00:00Z'}]}
+            window('ok', '2090-01-01T00:00:00Z'),
+            window('exhausted', '2090-01-03T00:00:00Z')]}
         with patch.object(self.ctx, 'dispatch_tool', side_effect=[
                 json.dumps({'runtimes': {'claude': model_limited}}),
                 json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch:
             self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
         self.assertEqual(dispatch.call_args.args[1]['until'], '2090-01-03T00:00:00+00:00')
         on_credits = {'state': 'exhausted', 'profiles': {PEER: 'on_credits'},
-                      'windows': [{'state': 'exhausted', 'reset_at': '2090-01-03T00:00:00Z'}]}
+                      'windows': [window('exhausted', '2090-01-03T00:00:00Z')]}
         with patch.object(self.ctx, 'dispatch_tool', return_value=json.dumps({'runtimes': {'claude': on_credits}})):
             self.assertIsNone(self.call(REVIEW, reviewer=PEER))
 
     def test_latest_limiting_window_sets_reset_and_ignores_healthy_window(self):
         reading = {'state': 'exhausted', 'profiles': {PEER: 'exhausted'}, 'windows': [
-            {'state': 'critical', 'reset_at': '2090-01-01T00:00:00Z'},
-            {'state': 'ok', 'reset_at': '2090-02-01T00:00:00Z'},
-            {'state': 'exhausted', 'reset_at': '2090-01-02T00:00:00Z'},
+            window('critical', '2090-01-01T00:00:00Z'),
+            window('ok', '2090-02-01T00:00:00Z'),
+            window('exhausted', '2090-01-02T00:00:00Z'),
         ]}
         self.ctx.settings['review_holds'] = {f'work/{PEER}': '2090-01-01T12:00:00Z'}
         with patch.object(self.ctx, 'dispatch_tool', side_effect=[json.dumps({'runtimes': {'claude': reading}}),
