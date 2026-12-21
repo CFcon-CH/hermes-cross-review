@@ -10,6 +10,7 @@ import unittest
 from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -264,8 +265,10 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNotNone(git)
 
         def run(*args, env=None, cwd=self.workspace):
-            subprocess.run((git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args),
-                           cwd=cwd, check=True, capture_output=True, env=env)
+            # Without line-ending conversion, as Git for Windows would apply, the checked-out bytes are the blobs.
+            return subprocess.run((git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                                   '-c', 'core.autocrlf=false', *args),
+                                  cwd=cwd, check=True, capture_output=True, env=env).stdout
 
         run('init', '-q')
         (self.workspace / 'tracked.py').write_text('value = 1\n', encoding='utf-8')
@@ -333,6 +336,9 @@ class WorkerTest(unittest.TestCase):
     def test_hidden_index_flags_and_moved_refs_need_review(self):
         run = self.git_workspace()
         self.assertIndexHiddenChangesNeedReview(run, self.workspace, 'tracked.py')
+        # A flag can hide a later change, so it needs review even while the content still matches.
+        self.assertWorktreeChangeNeedsReview(partial(run, 'update-index', '--skip-worktree', 'tracked.py'),
+                                             partial(run, 'update-index', '--no-skip-worktree', 'tracked.py'))
         self.reclaim()
         self.assertIsNone(self.call(COMPLETE))
         run('update-ref', 'refs/remotes/origin/feature', 'HEAD')
@@ -368,6 +374,9 @@ class WorkerTest(unittest.TestCase):
         run('commit', '-q', '--allow-empty', '-m', 'undone', cwd=library)
         run('reset', '-q', '--hard', 'HEAD~1', cwd=library)
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        # A clean submodule at another commit than the superproject records is a change.
+        self.assertWorktreeChangeNeedsReview(partial(run, 'commit', '-q', '--allow-empty', '-m', 'ahead', cwd=library),
+                                             partial(run, 'checkout', '-q', '--detach', 'HEAD~1', cwd=library))
         # Git cannot read a submodule that is not checked out.
         run('submodule', '--quiet', 'deinit', '--force', 'library')
         with self.assertLogs(cross_review.__name__, 'ERROR'):
@@ -406,35 +415,136 @@ class WorkerTest(unittest.TestCase):
             self.reclaim()
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
-    def test_configured_filters_never_run_and_need_review(self):
+    def test_configured_filters_never_run_and_raw_content_decides(self):
         run = self.git_workspace()
         library = self.add_submodule(run, self.workspace, 'library')
         root = self.workspace.parent
         script, marker, attributes = root / 'marker_filter.py', root / 'filter-ran', root / 'attributes'
-        script.write_text('import pathlib, shutil, sys\npathlib.Path(sys.argv[1]).touch()\n'
-                          'shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)\n', encoding='utf-8')
-        attributes.write_text('* filter=marker\n', encoding='utf-8')
+        # Like a clean filter that hides a change, the driver turns any content into the indexed one.
+        script.write_text('import pathlib, sys\npathlib.Path(sys.argv[1]).touch()\n'
+                          'sys.stdout.write("value = 1\\n")\n', encoding='utf-8')
         command = shlex.join(Path(path).as_posix() for path in (sys.executable, script, marker))
-        for checkout, name in ((self.workspace, 'tracked.py'), (library, 'lib.py')):
-            for key in ('clean', 'smudge', 'process'):
-                with self.subTest(checkout=checkout.name, key=key):
-                    run('config', f'filter.marker.{key}', command, cwd=checkout)
-                    # A changed timestamp makes status compare the content through the clean filter.
-                    mtime = (checkout / name).stat().st_mtime_ns + 2_000_000_000
-                    os.utime(checkout / name, ns=(mtime, mtime))
-                    # A driver that no tracked file uses never runs.
+        # A subdirectory's attributes apply a macro that the sources below may define.
+        for checkout in (library, self.workspace):
+            (checkout / 'pkg').mkdir()
+            (checkout / 'pkg' / 'module.py').write_text('value = 1\n', encoding='utf-8')
+            (checkout / 'pkg' / '.gitattributes').write_text('module.py marked\n', encoding='utf-8')
+            run('add', '-A', cwd=checkout)
+            run('commit', '-qm', 'pkg', cwd=checkout)
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        sources = (('core.attributesFile', '* filter={}\n', '', None),
+                   ('info/attributes', '', '* filter={}\n', None),
+                   ('subdirectory macro', '', '[attr]marked filter={}\n', 'pkg/module.py'))
+
+        def rewrite(path, content):
+            # The same size and a later timestamp make status compare the content through the filter.
+            path.write_text(content, encoding='utf-8')
+            mtime = path.stat().st_mtime_ns + 2_000_000_000
+            os.utime(path, ns=(mtime, mtime))
+
+        for checkout, top in ((self.workspace, 'tracked.py'), (library, 'lib.py')):
+            info = Path(os.fsdecode(run('rev-parse', '--absolute-git-dir', cwd=checkout).strip())) / 'info'
+            info.mkdir(exist_ok=True)
+            run('config', 'core.attributesFile', attributes.as_posix(), cwd=checkout)
+            for (source, global_line, info_line, target), driver, keys in product(
+                    sources, ('marker', ''), (('clean', 'smudge'), ('process',))):
+                with self.subTest(checkout=checkout.name, source=source, driver=driver, keys=keys):
+                    marker.unlink(missing_ok=True)
+                    attributes.write_text(global_line.format(driver), encoding='utf-8')
+                    (info / 'attributes').write_text(info_line.format(driver), encoding='utf-8')
+                    for key in keys:
+                        run('config', f'filter.{driver}.{key}', command, cwd=checkout)
+                    path = checkout / (target or top)
+                    # The raw content is the indexed blob: no filter is needed to show that it is unchanged.
+                    rewrite(path, 'value = 1\n')
                     self.reclaim()
-                    self.assertIsNone(self.call(COMPLETE))
-                    run('config', 'core.attributesFile', attributes.as_posix(), cwd=checkout)
-                    # Neither the completion check nor the claim hook runs it once it applies.
-                    completion = self.call(COMPLETE)
+                    unchanged = self.call(COMPLETE)
+                    # The filter would make this change look unchanged to status; the raw content differs.
+                    rewrite(path, 'value = 2\n')
+                    changed = self.call(COMPLETE)
                     self.reclaim()
+                    changed_at_claim = self.call(COMPLETE)
                     self.assertFalse(marker.exists(), 'Git ran the filter')
-                    self.assertBlocked(completion, 'Code cards')
-                    self.assertBlocked(self.call(COMPLETE), 'Code cards')
-                    self.assertFalse(marker.exists(), 'Git ran the filter')
-                    run('config', '--unset', 'core.attributesFile', cwd=checkout)
-                    run('config', '--unset', f'filter.marker.{key}', cwd=checkout)
+                    self.assertIsNone(unchanged)
+                    self.assertBlocked(changed, 'Code cards')
+                    self.assertBlocked(changed_at_claim, 'Code cards')
+                    path.write_text('value = 1\n', encoding='utf-8')
+                    for key in keys:
+                        run('config', '--unset', f'filter.{driver}.{key}', cwd=checkout)
+
+    def test_no_change_evidence_runs_only_git_commands_that_cannot_filter(self):
+        # Status, diff, checkout and hash-object without --no-filters can run a filter
+        # driver; the evidence is read from one snapshot of refs, objects, index and raw files.
+        run = self.git_workspace()
+        self.add_submodule(run, self.workspace, 'library')
+        commands = []
+        check_output = subprocess.check_output
+
+        def record(argv, **kwargs):
+            commands.append(argv[4])
+            return check_output(argv, **kwargs)
+
+        with patch.object(cross_review.no_change.subprocess, 'check_output', side_effect=record):
+            self.reclaim()
+            self.assertIsNone(self.call(COMPLETE))
+        self.assertLessEqual(set(commands), {'rev-parse', 'for-each-ref', 'count-objects', 'ls-files', 'ls-tree'})
+        # Claim and completion each read HEAD once per checkout.
+        self.assertEqual(commands.count('rev-parse'), 4)
+
+    def assertWorktreeChangeNeedsReview(self, change, undo):
+        """A change made during the card, or present at its claim, needs review; undone, the card can complete."""
+        self.reclaim()
+        change()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        self.reclaim()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        undo()
+        self.reclaim()
+        self.assertIsNone(self.call(COMPLETE))
+
+    def test_deleted_or_replaced_tracked_file_needs_review(self):
+        self.git_workspace()
+        tracked = self.workspace / 'tracked.py'
+
+        def replace_with_directory():
+            tracked.unlink()
+            tracked.mkdir()
+
+        def restore():
+            if tracked.is_dir():
+                tracked.rmdir()
+            tracked.write_text('value = 1\n', encoding='utf-8')
+
+        for change in (tracked.unlink, replace_with_directory):
+            with self.subTest(change.__name__):
+                self.assertWorktreeChangeNeedsReview(change, restore)
+
+    @unittest.skipIf(os.name == 'nt', 'Git for Windows records neither symbolic links nor executable bits by default')
+    def test_symbolic_links_and_executable_bits_are_compared_without_filters(self):
+        run = self.git_workspace()
+        link, tracked = self.workspace / 'link', self.workspace / 'tracked.py'
+        link.symlink_to('tracked.py')
+        run('add', 'link')
+        run('commit', '-qm', 'link')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+
+        def retarget():
+            link.unlink()
+            link.symlink_to('elsewhere.py')
+
+        def replace_with_file():
+            # A file holding the link's target is still a change of type.
+            link.unlink()
+            link.write_text('tracked.py', encoding='utf-8')
+
+        def restore():
+            link.unlink()
+            link.symlink_to('tracked.py')
+            tracked.chmod(0o644)
+
+        for change in (retarget, replace_with_file, partial(tracked.chmod, 0o755)):
+            with self.subTest(getattr(change, '__name__', 'chmod')):
+                self.assertWorktreeChangeNeedsReview(change, restore)
 
     def test_refs_moved_before_the_claim_do_not_need_review(self):
         run = self.git_workspace()
@@ -452,13 +562,19 @@ class WorkerTest(unittest.TestCase):
             run('update-index', flag, 'tracked.py')
             tracked.write_text('value = 2\n', encoding='utf-8')
 
+        def stage():
+            modify('--no-assume-unchanged')
+            run('add', 'tracked.py')
+
         def restore():
             run('update-index', '--no-assume-unchanged', 'tracked.py')
+            run('reset', '-q')
             run('checkout', '-q', '--', 'tracked.py')
 
         # Each change exists at the claim, so the run that removes it changed the workspace.
         for name, dirty, undo in (('untracked', leftover.touch, leftover.unlink),
                                   ('modified', partial(modify, '--no-assume-unchanged'), restore),
+                                  ('staged', stage, restore),
                                   ('hidden', partial(modify, '--assume-unchanged'), restore)):
             with self.subTest(name):
                 dirty()
