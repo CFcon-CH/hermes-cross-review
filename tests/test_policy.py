@@ -349,7 +349,8 @@ class WorkerTest(unittest.TestCase):
     def test_home_relative_workspace_is_resolved_like_hermes_in_claim_and_completion(self):
         self.git_workspace()
         # Hermes stores '~/...' until the dispatcher resolves it, after the claim hook ran.
-        self.env['HOME'] = str(self.workspace.parent)
+        # Path.expanduser reads HOME on POSIX and USERPROFILE on Windows.
+        self.env['HOME'] = self.env['USERPROFILE'] = str(self.workspace.parent)
         for stored_after_claim in ('~/workspace', str(self.workspace)):
             with self.subTest(stored_after_claim=stored_after_claim):
                 self.mark_local_workspace('dir')
