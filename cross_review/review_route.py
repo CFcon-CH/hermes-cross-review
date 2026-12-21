@@ -50,13 +50,14 @@ def deferral(ctx, board, reviewer, now):
         return rule_reset
     try:
         budget_reset = _future(stamp, now)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: converting a timestamp near datetime.max to UTC leaves datetime's range.
         budget_reset = None
     if budget_reset is None:
         # Without a known future reset, retry later rather than skip or block the review.
         # The fallback never shortens a later operator hold.
         budget_reset = (now + FALLBACK).replace(microsecond=0)
-    return max(filter(None, [rule_reset, budget_reset]))
+    return budget_reset if rule_reset is None else max(rule_reset, budget_reset)
 
 
 def park(ctx, board, task, reviewer, reset):

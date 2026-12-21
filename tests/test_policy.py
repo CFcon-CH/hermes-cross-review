@@ -5,7 +5,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -101,7 +101,9 @@ class WorkerTest(unittest.TestCase):
         self.connect = Mock(side_effect=sqlite3.connect)
         self.get_task = Mock(side_effect=self.read_card)
         self.clear_override = Mock(side_effect=self.set_model_override)
-        self.host = SimpleNamespace(get_task=self.get_task, set_model_override=self.clear_override)
+        self.workspaces_root = Mock(return_value=root / 'scratch-root')
+        self.host = SimpleNamespace(get_task=self.get_task, set_model_override=self.clear_override,
+                                    workspaces_root=self.workspaces_root)
         self.host_connection = SimpleNamespace(connect=self.connect, connect_closing=self.connect_closing,
                                                write_txn=self.write_txn)
         self.enterContext(patch.dict('sys.modules', {
@@ -158,13 +160,60 @@ class WorkerTest(unittest.TestCase):
             conn.execute("UPDATE tasks SET workspace_kind = ?, workspace_path = ?, completion_contract = 'local-only'",
                          (kind, str(self.workspace)))
 
-    def test_empty_local_scratch_can_complete_with_audit(self):
+    def first_run(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('INSERT INTO task_runs SELECT ?, NULL, NULL WHERE NOT EXISTS '
+                         '(SELECT 1 FROM task_runs WHERE task_id = ?)', (TASK, TASK))
+
+    def claim_local_workspace(self, kind='scratch'):
+        """A local card whose first run the dispatcher has claimed, with the claim hook's baseline."""
+        self.mark_local_workspace(kind)
+        self.first_run()
+        self.claim()
+
+    def test_empty_local_scratch_can_complete_with_audit_against_its_claim(self):
         self.mark_local_workspace()
+        self.first_run()
+        # No baseline: the folder cannot show that it was already empty at the claim.
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        self.claim()
         self.assertIsNone(self.call(COMPLETE, summary='No change'))
         self.assertIn('no-change', self.ctx.comments[0]['body'])
 
-    def test_local_scratch_with_git_or_code_signal_still_needs_review(self):
+    def test_workspace_emptied_during_the_card_needs_review(self):
+        # The files present at the claim may have been the card's work.
+        (self.workspace / 'notes.txt').touch()
+        self.claim_local_workspace('dir')
+        (self.workspace / 'notes.txt').unlink()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_checkout_removed_during_the_card_needs_review(self):
+        self.git_workspace()
+        self.claim()
+        # An empty folder is not the clean checkout recorded at the claim.
+        (self.workspace / '.git').rename(self.workspace.parent / 'moved.git')
+        (self.workspace / 'tracked.py').unlink()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_workspace_that_hermes_creates_after_the_claim_counts_as_empty(self):
+        # Hermes creates a missing workspace only after the claim hook, and stores a fresh scratch path then.
         self.mark_local_workspace()
+        self.first_run()
+        self.workspace.rmdir()
+        scratch = self.workspaces_root.return_value / TASK
+        for stored_at_claim, created in ((str(self.workspace), self.workspace), (None, scratch)):
+            with self.subTest(stored_at_claim=stored_at_claim), closing(sqlite3.connect(self.db)) as conn:
+                with conn:
+                    conn.execute('UPDATE tasks SET workspace_path = ?', (stored_at_claim,))
+                self.reclaim()
+                created.mkdir(parents=True)
+                with conn:
+                    conn.execute('UPDATE tasks SET workspace_path = ?', (str(created),))
+                self.assertIsNone(self.call(COMPLETE))
+        self.workspaces_root.assert_called_once_with(board='work')
+
+    def test_local_scratch_with_git_or_code_signal_still_needs_review(self):
+        self.claim_local_workspace()
         for column, value in (
             ('branch_name', 'topic'), ('project_id', 'code'), ('completion_contract', 'OWNER/REPO'),
             ('workspace_kind', 'worktree'), ('body', 'See https://forge.example/o/r/pull/42'),
@@ -187,13 +236,14 @@ class WorkerTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute('INSERT INTO task_runs VALUES (?, ?, ?)', (TASK, 'previous attempt', '{}'))
             conn.execute('INSERT INTO task_comments VALUES (?, ?)', ('unrelated', 'https://git/a/b/pull/1'))
+        self.claim()
         self.assertIsNone(self.call(COMPLETE))
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute('INSERT INTO task_comments VALUES (?, ?)', (TASK, 'https://git/a/b/-/merge_requests/5'))
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
     def test_no_change_audit_failure_and_missing_workspace_fail_closed(self):
-        self.mark_local_workspace()
+        self.claim_local_workspace()
         self.ctx.reply = '{"ok": false}'
         self.assertBlocked(self.call(COMPLETE), 'record the non-code exception')
         # Unclear evidence routes the card to review, not to the operator.
@@ -201,7 +251,7 @@ class WorkerTest(unittest.TestCase):
         self.assertBlocked(self.call(COMPLETE), 'needs review; request it rather than blocking')
 
     def test_empty_subdirectory_inside_repository_is_not_a_no_change_workspace(self):
-        self.mark_local_workspace()
+        self.claim_local_workspace()
         (self.workspace.parent / '.git').mkdir()
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
@@ -211,9 +261,9 @@ class WorkerTest(unittest.TestCase):
         git = shutil.which('git', path=os.defpath + os.pathsep + os.environ.get('PATH', ''))
         self.assertIsNotNone(git)
 
-        def run(*args, env=None):
+        def run(*args, env=None, cwd=self.workspace):
             subprocess.run((git, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args),
-                           cwd=self.workspace, check=True, capture_output=True, env=env)
+                           cwd=cwd, check=True, capture_output=True, env=env)
 
         run('init', '-q')
         (self.workspace / 'tracked.py').write_text('value = 1\n', encoding='utf-8')
@@ -222,8 +272,7 @@ class WorkerTest(unittest.TestCase):
         run('update-ref', 'refs/remotes/origin/main', 'HEAD')
         run('checkout', '-q', '--detach', 'HEAD')
         self.env['PATH'] = str(Path(git).parent)
-        with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute('INSERT INTO task_runs VALUES (?, ?, ?)', (TASK, None, None))
+        self.first_run()
         return run
 
     def claim(self, task=TASK):
@@ -268,19 +317,54 @@ class WorkerTest(unittest.TestCase):
         run('branch', '-qD', 'scratch')
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
+    def assertIndexHiddenChangesNeedReview(self, run, checkout, name):
+        """Status reports a change hidden by an index flag of this checkout as clean."""
+        for flag in ('--assume-unchanged', '--skip-worktree'):
+            with self.subTest(flag=flag, checkout=checkout.name):
+                self.reclaim()
+                run('update-index', flag, name, cwd=checkout)
+                (checkout / name).write_text('value = 2\n', encoding='utf-8')
+                self.assertBlocked(self.call(COMPLETE), 'Code cards')
+                run('update-index', flag.replace('--', '--no-'), name, cwd=checkout)
+                run('checkout', '-q', '--', name, cwd=checkout)
+
     def test_hidden_index_flags_and_moved_refs_need_review(self):
         run = self.git_workspace()
-        for flag in ('--assume-unchanged', '--skip-worktree'):
-            with self.subTest(flag=flag):
-                self.reclaim()
-                run('update-index', flag, 'tracked.py')
-                (self.workspace / 'tracked.py').write_text('value = 2\n', encoding='utf-8')
-                self.assertBlocked(self.call(COMPLETE), 'Code cards')
-                run('update-index', flag.replace('--', '--no-'), 'tracked.py')
-                run('checkout', '-q', '--', 'tracked.py')
+        self.assertIndexHiddenChangesNeedReview(run, self.workspace, 'tracked.py')
         self.reclaim()
         self.assertIsNone(self.call(COMPLETE))
         run('update-ref', 'refs/remotes/origin/feature', 'HEAD')
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+
+    def test_hidden_changes_in_submodules_need_review(self):
+        run = self.git_workspace()
+        source, library = self.workspace.parent / 'library', self.workspace / 'library'
+        source.mkdir()
+        run('init', '-q', cwd=source)
+        (source / 'lib.py').write_text('value = 1\n', encoding='utf-8')
+        (source / '.gitignore').write_text('*.log\n', encoding='utf-8')
+        run('add', '.', cwd=source)
+        run('commit', '-qm', 'library', cwd=source)
+        run('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source.as_posix(), 'library')
+        run('commit', '-qm', 'add library')
+        run('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.reclaim()
+        self.assertIsNone(self.call(COMPLETE))
+        # The superproject's status sees neither the submodule's index flags nor its ignored files.
+        self.assertIndexHiddenChangesNeedReview(run, library, 'lib.py')
+        self.reclaim()
+        (library / 'debug.log').touch()
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        (library / 'debug.log').unlink()
+        # A submodule commit that was reset away remains in the submodule's object store.
+        self.reclaim()
+        run('commit', '-q', '--allow-empty', '-m', 'undone', cwd=library)
+        run('reset', '-q', '--hard', 'HEAD~1', cwd=library)
+        self.assertBlocked(self.call(COMPLETE), 'Code cards')
+        # Git cannot read a submodule that is not checked out.
+        run('submodule', '--quiet', 'deinit', '--force', 'library')
+        with self.assertLogs(cross_review.__name__, 'ERROR'):
+            self.reclaim()
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
     def test_refs_moved_before_the_claim_do_not_need_review(self):
@@ -351,23 +435,19 @@ class WorkerTest(unittest.TestCase):
             conn.execute("UPDATE cross_review_baselines SET workspace = 'elsewhere'")
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
-    def test_claim_hook_records_nothing_for_other_cards_or_plain_workspaces(self):
+    def test_claim_hook_records_nothing_for_other_cards(self):
         def baselines():
             with closing(sqlite3.connect(self.db)) as conn:
                 return conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'cross_review_baselines'").fetchone()
 
-        self.mark_local_workspace()
-        with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute('INSERT INTO task_runs VALUES (?, ?, ?)', (TASK, None, None))
-        self.claim()
-        self.assertIsNone(baselines())
-        self.workspace.rmdir()
-        self.claim()
-        self.workspace.mkdir()
         self.git_workspace()
         self.claim('t_missing')
+        # Only a scratch card has a path that Hermes derives after the claim.
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("DELETE FROM task_runs WHERE rowid > 1")
+            conn.execute('UPDATE tasks SET workspace_path = NULL')
+        self.claim()
+        self.mark_local_workspace('dir')
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE tasks SET branch_name = 'topic'")
         self.claim()
         self.assertIsNone(baselines())
@@ -439,7 +519,7 @@ class WorkerTest(unittest.TestCase):
             with patch.object(self.ctx, 'dispatch_tool', side_effect=['{}', error('down')]):
                 self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'did not confirm parking')
             del self.ctx.settings['review_holds']
-            self.mark_local_workspace()
+            self.claim_local_workspace()
             with patch.object(self.ctx, 'dispatch_tool', side_effect=error('down')):
                 self.assertBlocked(self.call(COMPLETE), 'record the non-code exception')
             with patch.object(self.ctx, 'get_config', side_effect=error('down')):
@@ -544,8 +624,9 @@ class WorkerTest(unittest.TestCase):
         self.assertLessEqual(until, datetime.now(UTC) + timedelta(hours=1))
 
     def test_known_limit_without_future_reset_parks_for_the_fallback_interval(self):
-        # Unknown, past, naive or malformed resets, and an older Budget Guard without profile_details.
-        details = [{PEER: {'resets_at': reset}} for reset in (None, '2000-01-01T00:00:00Z', '2090-01-01T00:00:00', 7)]
+        # Unknown, past, naive, malformed or out-of-range resets, and an older Budget Guard without profile_details.
+        details = [{PEER: {'resets_at': reset}} for reset in (
+            None, '2000-01-01T00:00:00Z', '2090-01-01T00:00:00', 7, '9999-12-31T23:59:59.999999-01:00')]
         for detail in (*details, None, {}, {PEER: None}):
             reading = {'state': 'critical', 'profiles': {PEER: 'critical'},
                        'windows': [window('critical', '2090-01-03T00:00:00Z')]}
@@ -585,7 +666,10 @@ class WorkerTest(unittest.TestCase):
     def test_later_of_operator_hold_and_budget_reset_applies(self):
         for rule, budget, until in (('2090-01-01T12:00:00Z', '2090-01-02T00:00:00Z', '2090-01-02T00:00:00+00:00'),
                                     ('2090-01-03T12:00:00Z', '2090-01-02T00:00:00Z', '2090-01-03T12:00:00+00:00'),
-                                    ('2090-01-03T12:00:00Z', None, '2090-01-03T12:00:00+00:00')):
+                                    ('2090-01-03T12:00:00Z', None, '2090-01-03T12:00:00+00:00'),
+                                    # Out of range in UTC: an unknown reset, so the later hold applies.
+                                    ('2090-01-03T12:00:00Z', '9999-12-31T23:59:59.999999-01:00',
+                                     '2090-01-03T12:00:00+00:00')):
             reading = {'state': 'exhausted', 'profiles': {PEER: 'exhausted'},
                        'profile_details': {PEER: {'model': None, 'resets_at': budget}}}
             self.ctx.settings['review_holds'] = {f'work/{PEER}': rule}
@@ -776,25 +860,42 @@ class WorkerTest(unittest.TestCase):
         self.ctx.settings.clear()
         self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
 
-    def test_unreadable_settings_govern_a_custom_builder_from_the_first_read(self):
-        error, backend = self.config_outage()
+    def assertUnusableSettingsGovernEveryProfile(self, *unusable):
+        """While these patches make the reviewers setting unusable, a custom builder is governed from the first read."""
+        def settings():
+            stack = ExitStack()
+            for patcher in unusable:
+                stack.enter_context(patcher)
+            return stack
+
         self.env['HERMES_PROFILE'] = 'operations'
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE tasks SET assignee = 'operations'")
         self.enterContext(patch.dict('sys.modules', {'hermes_cli.profiles': SimpleNamespace(
             current_profile_name=lambda: 'operations')}))
-        outage = patch.object(self.ctx, 'get_config', side_effect=error('config backend down'))
-        with backend, outage:
-            # The worker started during the outage, so it never read its own reviewer mapping.
+        with settings():
+            # The worker started with unusable settings, so it never read its own reviewer mapping.
             cross_review.register(self.ctx)
             self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
             self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'check plugin settings')
         # Readable settings that do not map the profile leave it ungoverned.
         self.assertIsNone(self.call(COMPLETE))
+        with settings():
+            self.claim_review()
+            # Reviewers still issue their verdicts.
+            self.assertIsNone(self.call(COMPLETE))
         del self.env['HERMES_KANBAN_TASK']
         self.assertIsNone(self.call(COMPLETE, task_id=TASK))
-        with backend, outage:
+        with settings():
             self.assertBlocked(self.call(COMPLETE, task_id=TASK), 'outside a Kanban worker')
+
+    def test_unreadable_settings_govern_a_custom_builder_from_the_first_read(self):
+        error, backend = self.config_outage()
+        self.assertUnusableSettingsGovernEveryProfile(
+            backend, patch.object(self.ctx, 'get_config', side_effect=error('config backend down')))
+
+    def test_malformed_reviewers_setting_fails_closed_like_an_unreadable_one(self):
+        self.assertUnusableSettingsGovernEveryProfile(patch.dict(self.ctx.settings, {'reviewers': ['operations']}))
 
     def test_lost_builtin_override_does_not_fall_back_to_default(self):
         for configured_at_start in (True, False):
@@ -818,14 +919,18 @@ class WorkerTest(unittest.TestCase):
         cross_review.register(self.ctx)
         self.assertIsNone(self.call(REVIEW, reviewer=PEER))
 
-    def test_bad_mapping_fails_closed_for_builders_only(self):
+    def test_bad_entry_fails_closed_for_its_builder_and_bad_mapping_for_every_profile(self):
         for setting in (False, {BUILDER: BUILDER}, {BUILDER: ''}, {BUILDER: 1}):
             with self.subTest(setting=setting):
                 self.ctx.settings['reviewers'] = setting
                 self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
         self.env['HERMES_PROFILE'] = 'operations'
-        self.ctx.settings['reviewers'] = False
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET assignee = 'operations'")
         self.assertIsNone(self.call(COMPLETE))
+        # A malformed setting cannot show that this profile is not a builder.
+        self.ctx.settings['reviewers'] = False
+        self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
 
     def test_noncanonical_added_builder_key_still_governs_that_profile(self):
         self.env['HERMES_PROFILE'] = 'extra-code'
