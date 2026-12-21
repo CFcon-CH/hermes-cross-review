@@ -27,8 +27,8 @@ def window(state, reset, scope='account', model=''):
 
 
 def budget_status(sonnet_reset):
-    """budget_status output of hermes-budget-guard 4cd5ffc (status_tool.status_json) for the profiles
-    {claude-engineering: claude, opus-advisor: claude} with profile_models {claude-engineering: Sonnet,
+    """budget_status output of hermes-budget-guard with profile_details (status_tool.status_json) for the
+    profiles {claude-engineering: claude, opus-advisor: claude} with profile_models {claude-engineering: Sonnet,
     opus-advisor: opus}: account windows healthy, the Sonnet week critical, the Opus week exhausted."""
     windows = [window('ok', '2090-01-01T05:00:00+00:00') | {'label': 'Session', 'used_percent': 40.0},
                window('ok', '2090-01-06T00:00:00+00:00') | {'used_percent': 50.0},
@@ -37,7 +37,9 @@ def budget_status(sonnet_reset):
     return json.dumps({'evaluated_at': '2090-01-01T00:00:00+00:00', 'runtimes': {'claude': {
         'state': 'ok', 'provider': 'claude-subscription', 'fetched_at': '2089-12-31T23:00:00+00:00', 'stale': False,
         'windows': windows, 'warnings': [], 'profiles': {PEER: 'critical', 'opus-advisor': 'exhausted'},
-        'credits': None}}, 'warnings': []})
+        'credits': None, 'profile_details': {
+            PEER: {'model': 'sonnet', 'resets_at': sonnet_reset},
+            'opus-advisor': {'model': 'opus', 'resets_at': '2090-01-05T00:00:00+00:00'}}}}, 'warnings': []})
 
 
 class Context:
@@ -193,8 +195,9 @@ class WorkerTest(unittest.TestCase):
         self.mark_local_workspace()
         self.ctx.reply = '{"ok": false}'
         self.assertBlocked(self.call(COMPLETE), 'record the non-code exception')
+        # Unclear evidence routes the card to review, not to the operator.
         self.workspace.rmdir()
-        self.assertBlocked(self.call(COMPLETE), 'could not evaluate')
+        self.assertBlocked(self.call(COMPLETE), 'needs review; request it rather than blocking')
 
     def test_empty_subdirectory_inside_repository_is_not_a_no_change_workspace(self):
         self.mark_local_workspace()
@@ -343,6 +346,81 @@ class WorkerTest(unittest.TestCase):
             self.claim()
         self.assertBlocked(self.call(COMPLETE), 'Code cards')
 
+    def test_home_relative_workspace_is_resolved_like_hermes_in_claim_and_completion(self):
+        self.git_workspace()
+        # Hermes stores '~/...' until the dispatcher resolves it, after the claim hook ran.
+        self.env['HOME'] = str(self.workspace.parent)
+        for stored_after_claim in ('~/workspace', str(self.workspace)):
+            with self.subTest(stored_after_claim=stored_after_claim):
+                self.mark_local_workspace('dir')
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute('DROP TABLE IF EXISTS cross_review_baselines')
+                    conn.execute("UPDATE tasks SET workspace_path = '~/workspace'")
+                self.claim()
+                with closing(sqlite3.connect(self.db)) as conn, conn:
+                    conn.execute('UPDATE tasks SET workspace_path = ?', (stored_after_claim,))
+                self.assertIsNone(self.call(COMPLETE))
+
+    def test_relative_workspace_is_never_no_change_evidence(self):
+        self.git_workspace()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE tasks SET workspace_path = 'workspace'")
+        self.claim()
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'cross_review_baselines'").fetchone())
+        self.assertBlocked(self.call(COMPLETE), 'needs review')
+
+    def test_git_failure_routes_the_card_to_review(self):
+        self.git_workspace()
+        self.claim()
+        with patch.object(cross_review.no_change.subprocess, 'check_output',
+                          side_effect=subprocess.TimeoutExpired('git', 3)):
+            self.assertBlocked(self.call(COMPLETE), 'needs review; request it rather than blocking')
+
+    def config_outage(self):
+        """Hermes' config_backend module with its SystemExit-derived outage error."""
+        error = type('ConfigBackendUnavailable', (SystemExit,), {})
+        return error, patch.dict('sys.modules', {'hermes_cli.config_backend': SimpleNamespace(
+            ConfigBackendUnavailable=error)})
+
+    def test_config_outage_from_a_dependency_never_escapes_the_hooks(self):
+        error, backend = self.config_outage()
+        with backend:
+            def settings(key, default):
+                if key in ('skip_cards', 'review_holds'):
+                    raise error('config backend down')
+                return default
+
+            with patch.object(self.ctx, 'get_config', side_effect=settings):
+                self.assertBlocked(self.call(COMPLETE), 'could not evaluate the exception')
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'could not evaluate the exception')
+            # Budget status is optional: its outage is no hold and the review proceeds.
+            with patch.object(self.ctx, 'dispatch_tool', side_effect=error('down')):
+                self.assertIsNone(self.call(REVIEW, reviewer=PEER))
+            self.ctx.settings['review_holds'] = {f'work/{PEER}': '2090-02-01T00:00:00Z'}
+            with patch.object(self.ctx, 'dispatch_tool', side_effect=['{}', error('down')]):
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'did not confirm parking')
+            del self.ctx.settings['review_holds']
+            self.mark_local_workspace()
+            with patch.object(self.ctx, 'dispatch_tool', side_effect=error('down')):
+                self.assertBlocked(self.call(COMPLETE), 'record the non-code exception')
+            with patch.object(self.ctx, 'get_config', side_effect=error('down')):
+                self.assertBlocked(self.call(COMPLETE), 'check plugin settings')
+            with (patch.object(self.host_connection, 'connect_closing', side_effect=error('down')),
+                  self.assertLogs(cross_review.__name__, 'ERROR')):
+                self.claim()
+            del self.env['HERMES_KANBAN_TASK']
+            with (patch.dict('sys.modules', {'hermes_cli.profiles': SimpleNamespace(
+                    current_profile_name=Mock(side_effect=error('down')))}),
+                  self.assertLogs(cross_review.__name__, 'ERROR')):
+                self.assertBlocked(self.call(COMPLETE, task_id=TASK), 'verify the active Hermes profile')
+
+    def test_host_shutdown_is_not_contained(self):
+        _, backend = self.config_outage()
+        with backend, patch.object(self.ctx, 'dispatch_tool', side_effect=SystemExit(0)), \
+                self.assertRaises(SystemExit):
+            self.call(REVIEW, reviewer=PEER)
+
     def test_authorized_handoff_clears_pins_before_commenting(self):
         dispatch = self.ctx.dispatch_tool
 
@@ -373,7 +451,8 @@ class WorkerTest(unittest.TestCase):
         return patch.object(self.ctx, 'dispatch_tool', side_effect=[json.dumps({'runtimes': {
             'codex': {'state': 'exhausted', 'profiles': {BUILDER: 'exhausted'}},
             'claude': {'state': state, 'profiles': {PEER: state}, 'stale': False,
-                       'windows': [window(state, reset)]},
+                       'windows': [window(state, reset)],
+                       'profile_details': {PEER: {'model': None, 'resets_at': reset}}},
         }}), '{"ok": true, "status": "scheduled", "task_id": "t_fixture"}'])
 
     def test_limited_reviewer_is_scheduled_at_its_reset_without_clearing_pins(self):
@@ -417,61 +496,61 @@ class WorkerTest(unittest.TestCase):
         self.assertLessEqual(until, datetime.now(UTC) + timedelta(hours=1))
 
     def test_known_limit_without_future_reset_parks_for_the_fallback_interval(self):
-        for reset in (None, '2000-01-01T00:00:00Z'):
+        # Unknown, past, naive or malformed resets, and an older Budget Guard without profile_details.
+        details = [{PEER: {'resets_at': reset}} for reset in (None, '2000-01-01T00:00:00Z', '2090-01-01T00:00:00', 7)]
+        for detail in (*details, None, {}, {PEER: None}):
             reading = {'state': 'critical', 'profiles': {PEER: 'critical'},
-                       'windows': [window('critical', reset)]}
+                       'windows': [window('critical', '2090-01-03T00:00:00Z')]}
+            if detail is not None:
+                reading['profile_details'] = detail
             start = datetime.now(UTC).replace(microsecond=0)
-            with (self.subTest(reset=reset), patch.object(self.ctx, 'dispatch_tool', side_effect=[
+            with (self.subTest(detail=detail), patch.object(self.ctx, 'dispatch_tool', side_effect=[
                     json.dumps({'runtimes': {'claude': reading}}),
                     json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch):
                 self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
             self.assertFallbackPark(dispatch, start)
         self.connect.assert_not_called()
 
-    def test_real_budget_status_parks_until_the_reviewer_model_reset_only(self):
-        settings = {'profile_models': {PEER: 'Sonnet', 'opus-advisor': 'opus'}}
-        host = SimpleNamespace(load_config_readonly=lambda: {
-            'plugins': {'entries': {'hermes-budget-guard': {'settings': settings}}}})
-        # Another model's window must neither delay the reviewer nor replace the fallback.
-        for config, sonnet_reset, until in ((host, '2090-01-03T00:00:00+00:00', '2090-01-03T00:00:00+00:00'),
-                                            (host, None, None), (None, '2090-01-03T00:00:00+00:00', None)):
+    def test_budget_status_profile_reset_sets_the_park_without_reading_hermes_config(self):
+        # Budget Guard resolves the reviewer's model and reset; cross-review never reads Hermes config.
+        for sonnet_reset in ('2090-01-03T00:00:00+00:00', None):
             start = datetime.now(UTC).replace(microsecond=0)
-            with (self.subTest(config=config, sonnet_reset=sonnet_reset),
-                  patch.dict('sys.modules', {'hermes_cli.config': config}),
+            with (self.subTest(sonnet_reset=sonnet_reset),
+                  patch.dict('sys.modules', {'hermes_cli.config': None}),
                   patch.object(self.ctx, 'dispatch_tool', side_effect=[
                       budget_status(sonnet_reset), json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})
                   ]) as dispatch):
                 self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
-                if until:
-                    self.assertEqual(dispatch.call_args.args[1]['until'], until)
+                if sonnet_reset:
+                    self.assertEqual(dispatch.call_args.args[1]['until'], sonnet_reset)
                 else:
                     self.assertFallbackPark(dispatch, start)
 
     def test_reviewer_profile_state_decides_over_runtime_state(self):
         model_limited = {'state': 'ok', 'profiles': {PEER: 'exhausted'}, 'windows': [
-            window('ok', '2090-01-01T00:00:00Z'),
-            window('exhausted', '2090-01-03T00:00:00Z')]}
+            window('ok', '2090-01-01T00:00:00Z'), window('exhausted', '2090-01-03T00:00:00Z')],
+            'profile_details': {PEER: {'model': 'sonnet', 'resets_at': '2090-01-03T00:00:00Z'}}}
         with patch.object(self.ctx, 'dispatch_tool', side_effect=[
                 json.dumps({'runtimes': {'claude': model_limited}}),
                 json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch:
             self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
         self.assertEqual(dispatch.call_args.args[1]['until'], '2090-01-03T00:00:00+00:00')
-        on_credits = {'state': 'exhausted', 'profiles': {PEER: 'on_credits'},
-                      'windows': [window('exhausted', '2090-01-03T00:00:00Z')]}
+        on_credits = model_limited | {'state': 'exhausted', 'profiles': {PEER: 'on_credits'}}
         with patch.object(self.ctx, 'dispatch_tool', return_value=json.dumps({'runtimes': {'claude': on_credits}})):
             self.assertIsNone(self.call(REVIEW, reviewer=PEER))
 
-    def test_latest_limiting_window_sets_reset_and_ignores_healthy_window(self):
-        reading = {'state': 'exhausted', 'profiles': {PEER: 'exhausted'}, 'windows': [
-            window('critical', '2090-01-01T00:00:00Z'),
-            window('ok', '2090-02-01T00:00:00Z'),
-            window('exhausted', '2090-01-02T00:00:00Z'),
-        ]}
-        self.ctx.settings['review_holds'] = {f'work/{PEER}': '2090-01-01T12:00:00Z'}
-        with patch.object(self.ctx, 'dispatch_tool', side_effect=[json.dumps({'runtimes': {'claude': reading}}),
-                          json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch:
-            self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
-        self.assertEqual(dispatch.call_args.args[1]['until'], '2090-01-02T00:00:00+00:00')
+    def test_later_of_operator_hold_and_budget_reset_applies(self):
+        for rule, budget, until in (('2090-01-01T12:00:00Z', '2090-01-02T00:00:00Z', '2090-01-02T00:00:00+00:00'),
+                                    ('2090-01-03T12:00:00Z', '2090-01-02T00:00:00Z', '2090-01-03T12:00:00+00:00'),
+                                    ('2090-01-03T12:00:00Z', None, '2090-01-03T12:00:00+00:00')):
+            reading = {'state': 'exhausted', 'profiles': {PEER: 'exhausted'},
+                       'profile_details': {PEER: {'model': None, 'resets_at': budget}}}
+            self.ctx.settings['review_holds'] = {f'work/{PEER}': rule}
+            with (self.subTest(rule=rule, budget=budget), patch.object(self.ctx, 'dispatch_tool', side_effect=[
+                    json.dumps({'runtimes': {'claude': reading}}),
+                    json.dumps({'ok': True, 'status': 'scheduled', 'task_id': TASK})]) as dispatch):
+                self.assertBlocked(self.call(REVIEW, reviewer=PEER), 'scheduled until')
+            self.assertEqual(dispatch.call_args.args[1]['until'], until)
 
     def test_schedule_failure_or_wrong_readback_never_mutates_pins_or_allows_handoff(self):
         for schedule in ('{"ok": false}', '{"ok": true, "status": "running"}',

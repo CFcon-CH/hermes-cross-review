@@ -125,10 +125,13 @@ def run_probe(home):
         git('commit', '-qm', 'base')
         git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         git('checkout', '-q', '--detach')
-        for change in (False, True):
+        # A '~/' path reaches the claim hook unexpanded; the dispatcher expands it only afterwards.
+        assert Path('~/git-workspace').expanduser() == checkout
+        for change, path in ((False, str(checkout)), (False, '~/git-workspace'), (True, str(checkout))):
             checked = kb.create_task(conn, title='Read-only check', assignee=builder, workspace_kind='dir',
-                                     workspace_path=str(checkout), completion_contract='local-only')
+                                     workspace_path=path, completion_contract='local-only')
             claim = kb.claim_task(conn, checked, claimer='baseline-probe')
+            assert claim.workspace_path == path
             if change:
                 (checkout / 'tracked.txt').write_text('changed\n', encoding='utf-8')
                 git('stash', '-q')
@@ -136,7 +139,8 @@ def run_probe(home):
             with patch.dict(os.environ, worker_pins(claim, builder)):
                 result = veto('kanban_complete', {'summary': 'No changes'})
                 assert (result is None) is not change, result
-        print('Native baseline: claim hook snapshot -> clean checkout completes; a dropped stash needs review')
+        print('Native baseline: claim hook snapshot -> clean checkout completes (also via ~/); '
+              'a dropped stash needs review')
 
         reset = '2090-01-01T12:00:00+00:00'
         deadline = int(datetime.fromisoformat(reset).timestamp())
@@ -147,6 +151,7 @@ def run_probe(home):
                               'windows': [{'label': 'Weekly', 'scope': 'account', 'used_percent': 95.0,
                                            'reset_at': reset, 'state': 'critical', 'forecast_raised': False,
                                            'model': '', 'projected_full': False}],
+                              'profile_details': {reviewer: {'model': None, 'resets_at': reset}},
                           }}}))
         code = kb.create_task(conn, title='Code with held review', assignee='probe-builder',
                               completion_contract='CFcon-CH/probe')

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import no_change, review_route, second_opinion
+from .failures import contained
 
 __version__ = "1.1.0"
 LOG = logging.getLogger(__name__)
@@ -71,7 +72,7 @@ def _configured_reviewers(ctx):
             else:
                 entries.setdefault(profile, peer)
         return entries
-    except Exception:
+    except contained():
         return None
 
 
@@ -83,7 +84,7 @@ def _audit_comment(ctx, task, board, body):
             "body": body,
         })
         return json.loads(response).get("ok") is True
-    except Exception:
+    except contained():
         return False
 
 
@@ -100,7 +101,7 @@ def _prepare_review_handoff(ctx, task, board):
                 return None
             if not set_model_override(conn, task, None):
                 raise RuntimeError("Hermes did not clear the override")
-    except Exception:
+    except contained():
         LOG.exception("Cannot verify or clear the Kanban model override before review")
         return _block("Cross-review could not read or clear the card's model override; "
                       "ask the operator to check the Kanban board, then retry the handoff.")
@@ -143,7 +144,9 @@ def _builder_decision(ctx, tool_name, args, task, reviewer, conn, card):
     elif no_change.eligible(conn, card, args):
         evidence = "verified local no-change evidence"
     else:
-        return _block(f"Code cards end with {handoff}")
+        # Unclear no-change evidence routes the card to the normal review handoff, never to a block.
+        return _block(f"Code cards end with {handoff}. Without verified no-change evidence this card "
+                      "needs review; request it rather than blocking the card.")
     if _audit_comment(ctx, task, board, f"Cross-review: {evidence} authorizes an attempt at kanban_complete."):
         return None
     return _block("Cross-review could not record the non-code exception via kanban_comment.")
@@ -170,7 +173,7 @@ def register(ctx):
             return None
         try:
             profile = _active_profile()
-        except Exception:
+        except contained():
             LOG.exception("Cannot verify Hermes profile for explicit lifecycle call outside Kanban")
             return _block("Cross-review could not verify the active Hermes profile; explicit lifecycle call denied.")
         read_reviewers()
@@ -197,7 +200,7 @@ def register(ctx):
         try:
             uri = Path(os.environ["HERMES_KANBAN_DB"]).resolve().as_uri() + "?mode=ro"
             board_db = closing(sqlite3.connect(uri, uri=True, timeout=1))
-        except Exception:
+        except contained():
             return _block(CLAIM_UNVERIFIED)
         with board_db as conn:
             return decide(conn, tool_name, args, task, profile, builder, reviewers)
@@ -207,7 +210,7 @@ def register(ctx):
             conn.row_factory = sqlite3.Row
             card = _claim(conn, task, profile)
             review_run = json.loads(card['claim_payload']).get('source_status', 'ready') == 'review'
-        except Exception:
+        except contained():
             return _block(CLAIM_UNVERIFIED)
         if review_run:
             if tool_name == COMPLETE:
@@ -227,7 +230,7 @@ def register(ctx):
                           "ask the operator to check plugin settings.")
         try:
             return _builder_decision(ctx, tool_name, args, task, reviewer, conn, card)
-        except Exception:
+        except contained():
             return _block("Cross-review could not evaluate the exception or tool arguments; ask the operator to check plugin settings.")
 
     def claimed(task_id, board, **_context):
@@ -237,7 +240,7 @@ def register(ctx):
 
             with connect_closing(board=board) as conn:
                 no_change.record_baseline(conn, task_id, write_txn)
-        except Exception:
+        except contained():
             LOG.exception("Cannot record the no-change baseline for %s/%s", board, task_id)
 
     ctx.register_hook("pre_tool_call", guard)

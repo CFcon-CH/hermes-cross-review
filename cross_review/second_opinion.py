@@ -5,6 +5,7 @@ import logging
 import os
 import re
 
+from .failures import contained
 from .second_opinion_config import setting
 
 LOG = logging.getLogger(__name__)
@@ -21,7 +22,7 @@ def configured_builders(ctx):
             raise TypeError("second_opinion_builders must be a list of profile IDs")
         names = (profile.strip().lower() for profile in profiles if isinstance(profile, str))
         return {name for name in names if PROFILE_ID.fullmatch(name)}
-    except Exception:
+    except contained():
         LOG.exception("Cannot read cross-review second_opinion_builders")
         return set()
 
@@ -149,7 +150,7 @@ def _can_release():
         _, db = _host()
         with db.connect_closing(board=os.environ["HERMES_KANBAN_BOARD"]) as conn:
             return bool(_claim(conn, task_id))
-    except Exception:
+    except contained():
         LOG.exception("Cannot verify second-opinion release tool visibility")
         return False
 
@@ -194,7 +195,7 @@ def _release(args, **_context):
                     key = _claim(conn, task_id)
                     if key and _unblock(kb, conn, task_id, key):
                         return json.dumps({"ok": True})
-    except Exception:
+    except contained():
         LOG.exception("Second-opinion unblock failed")
     return json.dumps({"ok": False, "error": "No active second-opinion claim for the original blockade, or release failed."})
 
@@ -214,7 +215,7 @@ def register(ctx):
             # Lock the entire decision, including scoped deduplication and audit comments.
             with db.connect_closing(board=board) as conn, db.write_txn(conn):
                 _wake(ctx, kb, conn, worker, reason)
-        except Exception:
+        except contained():
             LOG.exception("Second-opinion wake failed for %s/%s", board, task_id)
 
     def completed(task_id, board, **_context):
@@ -240,7 +241,7 @@ def register(ctx):
                         kb.archive_task(conn, task_id)
                     finally:
                         conn.execute("DROP TRIGGER temp.cross_review_archive_check")
-        except Exception:
+        except contained():
             LOG.exception("Second-opinion archive failed for %s/%s", board, task_id)
 
     ctx.register_hook("kanban_task_blocked", blocked)
