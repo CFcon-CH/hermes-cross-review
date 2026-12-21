@@ -4,7 +4,7 @@ The agent that builds a change should not be the one that signs it off. Hermes C
 
 ## Before you install
 
-- The tested Hermes Agent version and minimum declared version are **1.0.4**. The plugin uses that version's internal Kanban APIs and reads and writes its local SQLite board. Retest before upgrading; the version floor is not a promise that every later release works.
+- The minimum Hermes Agent version is **1.0.4**. The plugin uses internal Kanban APIs and reads and writes the local SQLite board. Retest before upgrading. Put Git on the worker's PATH if it needs to qualify detached checkouts for direct completion.
 - Use Hermes Kanban with separate builder and reviewer profiles. Configure the peers to use different models yourself: the plugin verifies profile routing, not model independence.
 - The guard needs **in-process** plugin execution in participating profiles. There are no extra Python dependencies. The second-opinion workflow additionally needs a `default` Kanban worker with `delegate_task`, Kanban comment access, the `cross-review` toolset and the configured delegation options.
 
@@ -36,11 +36,24 @@ plugins:
         reviewers:
           example-builder: example-reviewer
         skip_cards: []
+        review_holds: {}
         second_opinion_builders: []
 ```
 
 - **`reviewers`** adds to or overrides the [built-in map](cross_review/__init__.py). Use the same map across participating profiles. Use lowercase profile IDs with no surrounding whitespace; a noncanonical builder alias or an invalid or self-reviewing peer blocks that builder. Removing an explicit mapping the running hook already saw does not silently restore a default or remove enforcement. Restart the worker after an intentional removal. At startup a missing custom entry is indistinguishable from no configuration, so test custom mappings before dispatching work.
 - **`skip_cards`** defaults to `[]`. An operator can add an exact `board/task-id` such as `default/t_example` for a non-code card. Direct completion is permitted only after `kanban_comment` records the authorization; a failed audit vetoes the attempt. The comment is not evidence that completion succeeded. A normal review request still needs its mapped peer. Worker metadata cannot grant a skip. Remove temporary entries when no longer needed.
+
+### Direct completion with no code changes
+
+Without a `skip_cards` entry, a builder may complete directly when the claimed card has no branch or project binding, no worktree workspace kind, and no publication contract (absent or `local-only`). A recognized PR/MR URL or publication metadata in the card, its comments, its run history, or the completion request requires review. The board's recorded workspace must be an empty directory outside Git or a clean detached checkout whose commit is contained in a locally known remote-tracking branch. Staged, unstaged, untracked and ignored files count as changes for this check. Missing or unreadable evidence does not grant the exception. The plugin audits the allowed attempt on the board before letting Hermes complete it.
+
+This is a local check, not proof of what happened in another checkout or forge. A clean checkout on a named branch, a read-only report that links to a PR, or a non-Git directory with files still needs review unless the operator explicitly authorizes the exception with `skip_cards`.
+
+### Parking a held review route
+
+On a valid `kanban_request_review` to the mapped peer, the plugin reads Budget Guard's cache-only `budget_status` tool in the builder's runtime. Enable Budget Guard there and map the reviewer profile to its runtime in Budget Guard's `profiles` setting. A `critical` or `exhausted` reviewer runtime defers the handoff until the latest future reset of its limiting windows. The builder's own budget is not used to park a review. Without a usable automatic reading, an operator can set a hold with **`review_holds`**, mapping exact `board/reviewer` IDs to their budget reset, for example `{"engineering/example-reviewer": "2026-12-28T11:00:00+01:00"}`. Quote the timestamp in YAML. Expired holds are ignored; if both sources provide a deadline, the later one applies. An unavailable Budget Guard tool is not by itself a hold.
+
+The plugin calls native `kanban_schedule` with `until`, rather than `kanban_block`. Hermes ends the builder run as `scheduled` and returns the card to the normal queue at the deadline; the builder then retries the review request. Parking leaves the reviewer assignment and the builder's model pins unchanged. A known hold with no future reset, or a native refusal (for example, on a goal-mode card), vetoes the review request without moving the card to `blocked` or parking it indefinitely.
 
 **Scope:** This is a tool guard, not board access control. It governs the active worker's relevant `kanban_complete` and `kanban_request_review` calls, and rejects explicit out-of-worker calls to those tools for governed profiles (or when the active profile cannot be resolved). An absent hook or unhandled hook exception is not a Hermes veto. CLI, API and dashboard administration are outside this guard.
 
@@ -61,12 +74,12 @@ For the opinion worker, enable the `delegation` and `cross-review` toolsets as w
 
 ## Privacy and data flow
 
-- **Network destinations:** The source-install command retrieves the repository from GitHub. The plugin itself opens no network connections, sends no telemetry, starts no shell commands and runs no background service. Hermes can send normal builder and reviewer task context to the model providers or endpoints configured for those profiles. For second opinions there are two separate destinations:
+- **Network destinations:** The source-install command retrieves the repository from GitHub. The plugin itself opens no network connections, sends no telemetry and runs no background service. It invokes local, read-only Git commands (without a shell or fetch) for detached-checkout checks. Hermes can send normal builder and reviewer task context to the model providers or endpoints configured for those profiles. For second opinions there are two separate destinations:
   1. When Hermes runs the opinion card, the configured model provider or endpoint for the `default` worker can receive the card body, including the selected, redacted source-card context, as part of the worker's normal model prompt. This can happen even if no delegation call succeeds.
   2. When the worker delegates, the separately configured providers or endpoints for the delegation options can receive whatever context the worker includes in its delegation prompts.
 
   There is no plugin-owned inference endpoint. Check each route and its retention policy before enabling second opinions on sensitive boards.
-- **Reads and writes:** The plugin reads Hermes profile settings, local worker identity/claim environment metadata and the board's SQLite database outside the plugin directory. It reads the current claim and task/block/run metadata and prior handoff summaries. It uses Hermes's redactor on the selected JSON context copied to the opinion card: board, task ID, title, assignee, reason and last handoff (or result fallback), not a blanket copy of the source task body. Redaction is not a guarantee that those fields are safe to send. Restrict access to the board and share only necessary context with delegated models.
+- **Reads and writes:** The plugin reads Hermes profile settings, local worker identity/claim metadata and the board's SQLite database. No-change checks also read the card's comments, run metadata, and workspace state. Review parking reads the cache-only Budget Guard result and uses the native schedule tool to persist the reset deadline. The plugin uses Hermes's redactor on the selected JSON context copied to the opinion card: board, task ID, title, assignee, reason and last handoff (or result fallback), not a blanket copy of the source task body. Redaction is not a guarantee that those fields are safe to send. Restrict access to the board and share only necessary context with delegated models.
 - **Persistence:** Settings live in the selected Hermes profiles. The board keeps skip audits, repeat-block comments and events, the scratch card and its deduplication marker, and recommendations written by the opinion worker. The plugin can also change the original block state and archive its own opinion cards. Archiving is not deletion. The plugin creates no separate data store; Hermes's usual session and log retention can still apply.
 - **Identities and credentials:** The policy uses local Hermes profile and worker claim identities; `default` executes opinion work, and the plugin marks the records it creates. It requests no API keys or OAuth grants, reads no credential stores and does not store tokens. Any credentials for model calls or installation belong to the Hermes provider setup or Git client, not to the plugin.
 
