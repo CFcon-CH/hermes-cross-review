@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 .coverage
 coverage.xml
+*.whl
+wheelhouse/
+.venv/
+venv/

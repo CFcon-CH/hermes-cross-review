@@ -116,15 +116,13 @@ def _wrong_scope(args, task, board):
 
 
 def _review_handoff(ctx, task, board, reviewer):
-    held, reset = review_route.deferral(ctx, board, reviewer, datetime.now(UTC))
-    if not held:
-        return _prepare_review_handoff(ctx, task, board)
+    reset = review_route.deferral(ctx, board, reviewer, datetime.now(UTC))
     if reset is None:
-        return _block("Cross-review route is held but no future budget reset is known; retry after refreshing budget status.")
+        return _prepare_review_handoff(ctx, task, board)
     if not review_route.park(ctx, board, task, reviewer, reset):
         return _block("Cross-review route is held; kanban_schedule did not confirm parking. Check the card and retry.")
     # Veto the original handoff after Hermes has ended this run as scheduled.
-    return _block(f"Cross-review: card scheduled until {reset.isoformat()} (review budget reset).")
+    return _block(f"Cross-review: card scheduled until {reset.isoformat()} (held review route).")
 
 
 def _builder_decision(ctx, tool_name, args, task, reviewer, conn, card):

@@ -24,7 +24,7 @@ def _git(workspace, *args):
     )
 
 
-def _clean_workspace(path):
+def _clean_workspace(path, since):
     workspace = Path(path).resolve(strict=True)
     if not (workspace / '.git').exists():
         # A plain workspace must be empty and not be a subdirectory of Git.
@@ -35,9 +35,12 @@ def _clean_workspace(path):
                   '--ignored=matching', '--ignore-submodules=none').splitlines()
     if b'# branch.head (detached)' not in status or not all(line.startswith(b'# ') for line in status):
         return False
-    # A clean detached HEAD can still be a new local commit. Prove that a
-    # locally known remote branch contains it, without a network request.
-    return bool(_git(workspace, 'for-each-ref', '--contains=HEAD', '--count=1', 'refs/remotes/'))
+    # A clean checkout can hide work in commits made since the card was
+    # created: a stash, a local branch or a pushed branch. Any such commit is a
+    # change. Otherwise prove that a locally known remote branch contains HEAD,
+    # without a network request.
+    return not _git(workspace, 'rev-list', '--all', f'--max-age={since}', '--max-count=1') and bool(
+        _git(workspace, 'for-each-ref', '--contains=HEAD', '--count=1', 'refs/remotes/'))
 
 
 def eligible(conn, card, args):
@@ -52,4 +55,4 @@ def eligible(conn, card, args):
                            (card['id'], card['id']))
     if any(PR.search(' '.join(filter(None, row))) for row in history):
         return False
-    return _clean_workspace(card['workspace_path'])
+    return _clean_workspace(card['workspace_path'], int(card['created_at']))
